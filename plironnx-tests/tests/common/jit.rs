@@ -16,11 +16,110 @@ use pliron::{
 use pliron_llvm::llvm_sys::lljit::SimpleJIT;
 use pliron_tensor::tensor::runtime_utils::TensorDesciptor;
 use plironnx::onnx::{
-    entrypoint_abi::compile_packed_entrypoint,
+    entrypoint_abi::{EntrypointAbi, compile_packed_entrypoint},
     from_onnx_graph::{build_module, parse_onnx_file},
 };
 
 use super::common;
+
+/// A compiled test model. The packed entry point can be called more than once.
+pub struct CompiledModel {
+    jit: SimpleJIT,
+    abi: EntrypointAbi,
+}
+
+impl CompiledModel {
+    /// Call the packed entry point.
+    ///
+    /// Each entry of `inputs` points to a tensor descriptor or to a scalar value.
+    /// Each entry of `outputs` points to storage for a tensor descriptor (see
+    /// [`build_empty_output_descriptor`]) or for a scalar value.
+    pub fn call(&self, inputs: &[*const u8], outputs: &[*mut u8]) {
+        assert_eq!(
+            (self.abi.num_inputs, self.abi.num_outputs),
+            (inputs.len(), outputs.len())
+        );
+        let function = unsafe {
+            self.jit
+                .lookup_symbol::<extern "C" fn(*const *const u8, *const *mut u8) -> ()>("main")
+        }
+        .expect("failed to find compiled main function");
+        function(inputs.as_ptr(), outputs.as_ptr());
+    }
+
+    /// Run the model with one f32 tensor input and one f32 tensor output.
+    ///
+    /// `output_shape` (of any rank) specifies the expected output dimensions.
+    pub fn run_single_f32<const INPUT_D: usize, const OUTPUT_D: usize>(
+        &self,
+        input: &Tensor<INPUT_D>,
+        output_shape: [usize; OUTPUT_D],
+    ) -> Tensor<OUTPUT_D> {
+        let input_data = input.to_data();
+        let input_descriptor = build_input_descriptor::<f32>(&input_data);
+        let mut output = build_empty_output_descriptor(OUTPUT_D);
+        self.call(&[input_descriptor.as_ptr()], &[output.as_mut_ptr()]);
+        read_f32_output(&output, output_shape)
+    }
+
+    /// Run the model with one f32 tensor input and one or more f32 tensor outputs,
+    /// and return the elements of each output.
+    ///
+    /// `output_shapes` specifies the expected shape of each output.
+    pub fn run_f32_outputs<const INPUT_D: usize>(
+        &self,
+        input: &Tensor<INPUT_D>,
+        output_shapes: &[&[usize]],
+    ) -> Vec<Vec<f32>> {
+        let input_data = input.to_data();
+        let input_descriptor = build_input_descriptor::<f32>(&input_data);
+        let mut outputs: Vec<Vec<u8>> = output_shapes
+            .iter()
+            .map(|shape| build_empty_output_descriptor(shape.len()))
+            .collect();
+        let output_ptrs: Vec<*mut u8> = outputs
+            .iter_mut()
+            .map(|output| output.as_mut_ptr())
+            .collect();
+        self.call(&[input_descriptor.as_ptr()], &output_ptrs);
+        outputs
+            .iter()
+            .zip(output_shapes)
+            .map(|(output, shape)| read_output::<f32>(output, shape))
+            .collect()
+    }
+}
+
+/// Compile the ONNX model file `model_path`.
+///
+/// `model_path` may be absolute, or relative to [common::onnx_tests_dir].
+pub fn compile(model_path: impl AsRef<Path>) -> CompiledModel {
+    let graph = parse_onnx_file(common::onnx_tests_dir().join(model_path))
+        .expect("failed to parse ONNX test model");
+    let ctx = &mut Context::new();
+    let module = build_module(ctx, &graph, "onnx_module", "model").expect_ok(ctx);
+    compile_module(ctx, module)
+}
+
+/// Compile `onnx` dialect `ir` with its function `@model` as the entry point.
+pub fn compile_ir(ir: &str) -> CompiledModel {
+    let ctx = &mut Context::new();
+    let module = parse_from_str(spaced(Operation::top_level_parser()), ctx, ir).expect_ok(ctx);
+    let module = Operation::get_op::<ModuleOp>(module, ctx).expect("IR must be a builtin.module");
+    compile_module(ctx, module)
+}
+
+/// Compile `module`, with its function `@model` as the entry point.
+///
+/// Panics if `module` does not verify.
+fn compile_module(ctx: &mut Context, module: ModuleOp) -> CompiledModel {
+    verify_op(&module, ctx).expect_ok(ctx);
+    let (llvm_ctx, llvm_module, abi) =
+        compile_packed_entrypoint(ctx, module, "model", "main").expect_ok(ctx);
+    llvm_module.verify().expect("generated LLVM IR must verify");
+    let jit = SimpleJIT::new(llvm_ctx, llvm_module).expect("failed to create JIT");
+    CompiledModel { jit, abi }
+}
 
 /// Compile `model_path` and call its packed entry point once.
 /// `model_path` may be absolute, or relative to [common::onnx_tests_dir].
@@ -29,48 +128,16 @@ use super::common;
 /// Each entry of `outputs` points to storage for a tensor descriptor (see
 /// [`build_empty_output_descriptor`]) or for a scalar value.
 pub fn run_packed(model_path: impl AsRef<Path>, inputs: &[*const u8], outputs: &[*mut u8]) {
-    let graph = parse_onnx_file(common::onnx_tests_dir().join(model_path))
-        .expect("failed to parse ONNX test model");
-    let ctx = &mut Context::new();
-    let module = build_module(ctx, &graph, "onnx_module", "model").expect_ok(ctx);
-    run_packed_module(ctx, module, inputs, outputs);
+    compile(model_path).call(inputs, outputs);
 }
 
-/// Parse `onnx` dialect IR text, compile its function `@model`, and call its
-/// packed entry point once.
+/// Compile `onnx` dialect `ir` and call its packed entry point once.
 ///
 /// Each entry of `inputs` points to a tensor descriptor or to a scalar value.
 /// Each entry of `outputs` points to storage for a tensor descriptor (see
 /// [`build_empty_output_descriptor`]) or for a scalar value.
 pub fn run_packed_ir(ir: &str, inputs: &[*const u8], outputs: &[*mut u8]) {
-    let ctx = &mut Context::new();
-    let module = parse_from_str(spaced(Operation::top_level_parser()), ctx, ir).expect_ok(ctx);
-    let module = Operation::get_op::<ModuleOp>(module, ctx).expect("IR must be a builtin.module");
-    run_packed_module(ctx, module, inputs, outputs);
-}
-
-/// Verify `module`, compile its function `@model`, and call the packed entry point once.
-fn run_packed_module(
-    ctx: &mut Context,
-    module: ModuleOp,
-    inputs: &[*const u8],
-    outputs: &[*mut u8],
-) {
-    verify_op(&module, ctx).expect_ok(ctx);
-
-    let (llvm_ctx, llvm_module, abi) =
-        compile_packed_entrypoint(ctx, module, "model", "main").expect_ok(ctx);
-    assert_eq!(
-        (abi.num_inputs, abi.num_outputs),
-        (inputs.len(), outputs.len())
-    );
-    llvm_module.verify().expect("generated LLVM IR must verify");
-    let jit = SimpleJIT::new(llvm_ctx, llvm_module).expect("failed to create JIT");
-    let function = unsafe {
-        jit.lookup_symbol::<extern "C" fn(*const *const u8, *const *mut u8) -> ()>("main")
-    }
-    .expect("failed to find compiled main function");
-    function(inputs.as_ptr(), outputs.as_ptr());
+    compile_ir(ir).call(inputs, outputs);
 }
 
 /// Build the input descriptor of a Burn tensor. The descriptor points into
@@ -127,15 +194,7 @@ pub fn run_single_f32<const INPUT_D: usize, const OUTPUT_D: usize>(
     input: &Tensor<INPUT_D>,
     output_shape: [usize; OUTPUT_D],
 ) -> Tensor<OUTPUT_D> {
-    let input_data = input.to_data();
-    let input_descriptor = build_input_descriptor::<f32>(&input_data);
-    let mut output = build_empty_output_descriptor(OUTPUT_D);
-    run_packed(
-        model_path,
-        &[input_descriptor.as_ptr()],
-        &[output.as_mut_ptr()],
-    );
-    read_f32_output(&output, output_shape)
+    compile(model_path).run_single_f32(input, output_shape)
 }
 
 /// Compile and run a test model with one f32 tensor input and one or more f32 tensor outputs,
@@ -148,20 +207,5 @@ pub fn run_f32_outputs<const INPUT_D: usize>(
     input: &Tensor<INPUT_D>,
     output_shapes: &[&[usize]],
 ) -> Vec<Vec<f32>> {
-    let input_data = input.to_data();
-    let input_descriptor = build_input_descriptor::<f32>(&input_data);
-    let mut outputs: Vec<Vec<u8>> = output_shapes
-        .iter()
-        .map(|shape| build_empty_output_descriptor(shape.len()))
-        .collect();
-    let output_ptrs: Vec<*mut u8> = outputs
-        .iter_mut()
-        .map(|output| output.as_mut_ptr())
-        .collect();
-    run_packed(model_path, &[input_descriptor.as_ptr()], &output_ptrs);
-    outputs
-        .iter()
-        .zip(output_shapes)
-        .map(|(output, shape)| read_output::<f32>(output, shape))
-        .collect()
+    compile(model_path).run_f32_outputs(input, output_shapes)
 }

@@ -10,8 +10,8 @@ use pliron::{
         attr_interfaces::TypedAttrInterface,
         attributes::BoolAttr,
         op_interfaces::{
-            IsTerminatorInterface, NOpdsInterface, NResultsInterface, OneOpdInterface,
-            OneResultInterface, OperandNOfType, ResultNImplsTy, ResultNOfType,
+            AtLeastNOpdsInterface, IsTerminatorInterface, NOpdsInterface, NResultsInterface,
+            OneOpdInterface, OneResultInterface, OperandNOfType, ResultNImplsTy, ResultNOfType,
         },
         type_interfaces::FloatTypeInterface,
     },
@@ -390,7 +390,7 @@ pub fn onnx_reduced_shape(
         .iter()
         .enumerate()
         .filter(|(dim, _)| !reduced_dims.contains(dim))
-        .map(|(_, extent)| extent.clone())
+        .map(|(_, size)| size.clone())
         .collect()
 }
 
@@ -417,7 +417,7 @@ pub trait ReduceOpInterface:
             .clone()
     }
 
-    /// Are reduced dimensions retained with a unit extent or removed entirely?
+    /// Are reduced dimensions retained with size one or removed entirely?
     fn keepdims(&self, ctx: &Context) -> bool {
         self.get_operation()
             .deref(ctx)
@@ -762,7 +762,7 @@ pub fn matmul_shapes(lhs: &[Dimension], rhs: &[Dimension]) -> Option<MatMulShape
     let (rhs_batch, rhs_kn) = rhs_matrix.split_at(rhs_matrix.len() - 2);
     let (m, lhs_k) = (lhs_mk[0].clone(), lhs_mk[1].clone());
     let (rhs_k, n) = (rhs_kn[0].clone(), rhs_kn[1].clone());
-    // The two `K` extents must not conflict.
+    // The sizes of the two `K` dimensions must not conflict.
     if matches!((&lhs_k, &rhs_k), (Dimension::Static(l), Dimension::Static(r)) if l != r) {
         return None;
     }
@@ -791,7 +791,7 @@ pub fn matmul_shapes(lhs: &[Dimension], rhs: &[Dimension]) -> Option<MatMulShape
     })
 }
 
-/// Do `lhs` and `rhs` have the same rank without conflicting static extents?
+/// Do `lhs` and `rhs` have the same rank without conflicting static dimension sizes?
 fn shapes_may_match(lhs: &[Dimension], rhs: &[Dimension]) -> bool {
     lhs.len() == rhs.len()
         && lhs
@@ -884,6 +884,7 @@ impl Verify for CastOp {
 /// | operand | description |
 /// |-----|-------|
 /// | `input` | The tensor to reshape. |
+/// | `dynamic_dimensions` | One [Index](pliron_common_dialects::index::types::IndexType) operand per dynamic result dimension, in result-dimension order. |
 ///
 /// ### Result(s):
 ///
@@ -892,9 +893,9 @@ impl Verify for CastOp {
 /// | `result` | The input tensor's elements arranged in the resolved shape. |
 #[pliron_op(
     name = "onnx.reshape",
-    format = "$0 ` to ` type($0)",
+    format = "operands(CharSpace(`,`)) ` to ` type($0)",
     interfaces = [
-        OneOpdInterface,
+        AtLeastNOpdsInterface<1>,
         OneResultInterface,
         OperandNOfType<0, RankedTensorType>,
         ResultNOfType<0, RankedTensorType>,
@@ -913,12 +914,19 @@ impl DynamicDimensionOperandsOp for ReshapeOp {
 }
 
 impl ReshapeOp {
+    /// Create a reshape of `input` to `result_type`.
+    ///
+    /// The runtime sizes of `result_type`'s dynamic dimensions are
+    /// set to `dynamic_dimensions`.
     pub fn new(
         ctx: &mut Context,
         input: Value,
+        dynamic_dimensions: Vec<Value>,
         result_type: TypedHandle<RankedTensorType>,
     ) -> Self {
-        Operation::new_op::<Self>(ctx, vec![result_type.into()], vec![input], vec![], 0)
+        let mut operands = vec![input];
+        operands.extend(dynamic_dimensions);
+        Operation::new_op::<Self>(ctx, vec![result_type.into()], operands, vec![], 0)
     }
 }
 

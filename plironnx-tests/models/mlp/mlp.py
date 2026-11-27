@@ -19,6 +19,11 @@
 # - mlp.onnx produces logits: one score for each class of each image.
 # - mlp_softmax.onnx adds a Softmax classifier head after the logits, along the
 #   class axis, to produce class probabilities.
+#
+# Models with dynamic batch dimensions (they accept any number of images):
+# - mlp_dynamic_batch.onnx is mlp.onnx, with the Flatten of the legacy PyTorch exporter.
+# - mlp_softmax_dynamic_batch.onnx is mlp_softmax.onnx, with the `Reshape(x, [-1, 784])`
+#   of the PyTorch exporter based on `torch.export`.
 
 import numpy as np
 import onnx
@@ -39,13 +44,20 @@ def linear_params(rng, name, fan_in, fan_out):
     ]
 
 
-def build_model(softmax):
+def build_model(softmax, dynamic_batch=False):
     rng = np.random.default_rng(seed=0)
     initializers = linear_params(rng, "fc1", IN, HIDDEN) + linear_params(
         rng, "fc2", HIDDEN, OUT
     )
+    if dynamic_batch and softmax:
+        initializers.append(
+            numpy_helper.from_array(np.array([-1, IN], dtype=np.int64), "flat_shape")
+        )
+        flatten = helper.make_node("Reshape", ["x", "flat_shape"], ["flat"])
+    else:
+        flatten = helper.make_node("Flatten", ["x"], ["flat"], axis=1)
     nodes = [
-        helper.make_node("Flatten", ["x"], ["flat"], axis=1),
+        flatten,
         # Without `alpha` and `beta`, burn keeps this node a Gemm.
         helper.make_node(
             "Gemm", ["flat", "fc1.weight", "fc1.bias"], ["hidden"], transB=1
@@ -60,11 +72,12 @@ def build_model(softmax):
     if softmax:
         nodes.append(helper.make_node("Softmax", ["logits"], ["probabilities"], axis=1))
         output = "probabilities"
+    batch = "batch" if dynamic_batch else BATCH
     graph = helper.make_graph(
         nodes,
         "mlp",
-        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [BATCH, 1, 28, 28])],
-        [helper.make_tensor_value_info(output, TensorProto.FLOAT, [BATCH, OUT])],
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [batch, 1, 28, 28])],
+        [helper.make_tensor_value_info(output, TensorProto.FLOAT, [batch, OUT])],
         initializer=initializers,
     )
     return helper.make_model(
@@ -73,8 +86,13 @@ def build_model(softmax):
 
 
 if __name__ == "__main__":
-    for file_name, softmax in [("mlp.onnx", False), ("mlp_softmax.onnx", True)]:
-        onnx_model = build_model(softmax)
+    for file_name, softmax, dynamic_batch in [
+        ("mlp.onnx", False, False),
+        ("mlp_softmax.onnx", True, False),
+        ("mlp_dynamic_batch.onnx", False, True),
+        ("mlp_softmax_dynamic_batch.onnx", True, True),
+    ]:
+        onnx_model = build_model(softmax, dynamic_batch)
         onnx.checker.check_model(onnx_model)
         onnx.save(onnx_model, file_name)
         print(f"Finished exporting model to {file_name}")

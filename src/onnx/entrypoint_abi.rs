@@ -11,9 +11,9 @@ use pliron::{
             CallOpCallable, OneRegionInterface, OneResultInterface, SingleBlockRegionInterface,
             SymbolOpInterface,
         },
-        ops::{FuncOp as BuiltinFuncOp, ModuleOp},
+        ops::{FuncOp as BuiltinFuncOp, ModuleOp, ReturnOp as BuiltinReturnOp},
         type_interfaces::FunctionTypeInterface,
-        types::{FunctionType, UnitType},
+        types::FunctionType,
     },
     context::Context,
     identifier::Identifier,
@@ -28,12 +28,11 @@ use pliron::{
     op::{Op, verify_op},
     operation::Operation,
     result::Result,
-    r#type::{TypeHandle, TypedHandle},
+    r#type::TypeHandle,
     value::Value,
 };
 use pliron_common_dialects::cf::to_llvm::CFToLLVM;
 use pliron_llvm::{
-    builtin_to_llvm::BuiltinToLLVMConversion,
     llvm_sys::core::{LLVMContext, LLVMModule},
     ops::{CallOp, FuncOp, GepIndex, GetElementPtrOp, LoadOp, ReturnOp, StoreOp},
     types::{FuncType, PointerType, VoidType},
@@ -80,7 +79,6 @@ pub fn compile_packed_entrypoint(
     let model = find_func::<BuiltinFuncOp>(ctx, module, &Identifier::try_from(model_name)?)?;
     let abi = lower_model_outputs(ctx, model)?;
 
-    apply_dialect_conversion(ctx, &mut BuiltinToLLVMConversion, root)?;
     bufferize(&mut MallocFreeTMM, root, ctx)?;
     apply_dialect_conversion(ctx, &mut MemrefToCF, root)?;
     apply_dialect_conversion(ctx, &mut CFToLLVM, root)?;
@@ -118,8 +116,7 @@ fn find_func<T: Op + SymbolOpInterface>(
 
 /// Change model entry point to return through output-storage pointers.
 ///
-/// This runs after ONNX operation lowering and before builtin-to-LLVM conversion
-/// and tensor bufferization.
+/// This runs after ONNX operation lowering and before tensor bufferization.
 ///
 /// ```text
 /// // Before
@@ -131,15 +128,15 @@ fn find_func<T: Op + SymbolOpInterface>(
 /// // After
 /// builtin.func @model(
 ///     %image: tensor, %scale: f32, %result_out: ptr, %score_out: ptr
-/// ) -> unit {
+/// ) -> () {
 ///   ...
 ///   llvm.store %result, %result_out
 ///   llvm.store %score, %score_out
-///   llvm.return
+///   builtin.return
 /// }
 /// ```
 pub fn lower_model_outputs(ctx: &mut Context, func: BuiltinFuncOp) -> Result<EntrypointAbi> {
-    let func_ty = TypedHandle::<FunctionType>::from_handle(func.get_type(ctx), ctx)?;
+    let func_ty = func.get_type(ctx);
     let (input_types, num_outputs) = {
         let func_ty = func_ty.deref(ctx);
         (func_ty.arg_types(), func_ty.res_types().len())
@@ -152,7 +149,7 @@ pub fn lower_model_outputs(ctx: &mut Context, func: BuiltinFuncOp) -> Result<Ent
     let ptr = TypeHandle::from(PointerType::get(ctx, 0));
     let mut argument_types = input_types;
     argument_types.extend(core::iter::repeat_n(ptr, abi.num_outputs));
-    let new_ty = FunctionType::get(ctx, argument_types, vec![UnitType::get(ctx).into()]);
+    let new_ty = FunctionType::get(ctx, argument_types, vec![]);
     func.set_attr_builtin_func_type(ctx, TypeAttr::new(new_ty.into()));
 
     // Add one output-storage pointer argument for each result.
@@ -197,7 +194,7 @@ pub fn lower_model_outputs(ctx: &mut Context, func: BuiltinFuncOp) -> Result<Ent
             let store = StoreOp::new(ctx, output, output_ptr);
             rewriter.append_op(ctx, &store);
         }
-        let ret = ReturnOp::new(ctx, None);
+        let ret = BuiltinReturnOp::new(ctx, vec![]);
         rewriter.append_op(ctx, &ret);
         rewriter.erase_operation(ctx, op);
     }

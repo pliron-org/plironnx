@@ -1,0 +1,36 @@
+builtin.module @onnx_module 
+{
+  ^block1v1():
+    builtin.func @model: builtin.function <(tensor.ranked <?x?x4x6 : builtin.fp32 >) -> (tensor.ranked <?x?x6 : builtin.fp32 >, tensor.ranked <?x24 : builtin.fp32 >, tensor.ranked <?x2x3 : builtin.fp32 >)> 
+    {
+      ^entry_block2v1(x_v0: tensor.ranked <?x?x4x6 : builtin.fp32 >) !0:
+        v1 = index.constant <index.constant 0> : index.index ;
+        v2 = tensor.dim x_v0, v1 : index.index ;
+        v3 = index.constant <index.constant 1> : index.index ;
+        v4 = tensor.dim x_v0, v3 : index.index ;
+        v5 = index.constant <index.constant 4> : index.index ;
+        v6 = index.mul v4, v5 : index.index ;
+        reshape1_out1_v7 = onnx.reshape x_v0, v2, v6 to tensor.ranked <?x?x6 : builtin.fp32 > !1;
+        v8 = index.constant <index.constant 0> : index.index ;
+        v9 = tensor.dim x_v0, v8 : index.index ;
+        v10 = index.constant <index.constant 1> : index.index ;
+        v11 = tensor.dim x_v0, v10 : index.index ;
+        v12 = index.mul v9, v11 : index.index ;
+        flatten1_out1_v13 = onnx.reshape x_v0, v12 to tensor.ranked <?x24 : builtin.fp32 > !2;
+        v14 = index.constant <index.constant 0> : index.index ;
+        v15 = tensor.dim x_v0, v14 : index.index ;
+        v16 = index.constant <index.constant 1> : index.index ;
+        v17 = tensor.dim x_v0, v16 : index.index ;
+        v18 = index.mul v15, v17 : index.index ;
+        v19 = index.constant <index.constant 4> : index.index ;
+        v20 = index.mul v18, v19 : index.index ;
+        reshape2_out1_v21 = onnx.reshape x_v0, v20 to tensor.ranked <?x2x3 : builtin.fp32 > !3;
+        onnx.return reshape1_out1_v7, flatten1_out1_v13, reshape2_out1_v21
+    }
+}
+
+outlined_attributes:
+!0 = [builtin_given_names = builtin.given_names [x]]
+!1 = [builtin_given_names = builtin.given_names [reshape1_out1]]
+!2 = [builtin_given_names = builtin.given_names [flatten1_out1]]
+!3 = [builtin_given_names = builtin.given_names [reshape2_out1]]

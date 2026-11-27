@@ -3,7 +3,7 @@
 
 //! Tests from
 //! - onnx-tests' tests/gemm/mod.rs (burn-onnx repo), and
-//! - the Gemm nodes in models/gemm (see models/gemm/gemm_variants.py).
+//! - the Gemm nodes in models/gemm/gemm_variants.onnx (see models/gemm/gemm_variants.py).
 
 #[allow(dead_code)]
 mod gemm_model {

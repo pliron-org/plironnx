@@ -1,0 +1,126 @@
+builtin.module @onnx_module 
+{
+  ^block1v1():
+    llvm.func @model: llvm.func <llvm.void (llvm.struct <{ llvm.ptr (0), llvm.ptr (0), builtin.integer i64, llvm.array [4 x builtin.integer i64], llvm.array [4 x builtin.integer i64] } : Unpacked>, llvm.ptr (0), llvm.ptr (0), llvm.ptr (0)) variadic = false>
+      [] 
+    {
+      ^entry_block2v1(x_v0: llvm.struct <{ llvm.ptr (0), llvm.ptr (0), builtin.integer i64, llvm.array [4 x builtin.integer i64], llvm.array [4 x builtin.integer i64] } : Unpacked>, v25: llvm.ptr (0), v26: llvm.ptr (0), v27: llvm.ptr (0)) !0:
+        v190 = llvm.constant <builtin.integer <0: i64>> : builtin.integer i64;
+        v37 = llvm.extract_value x_v0[3] : llvm.array [4 x builtin.integer i64];
+        v38 = llvm.extract_value v37[0] : builtin.integer i64;
+        v191 = llvm.constant <builtin.integer <1: i64>> : builtin.integer i64;
+        v40 = llvm.extract_value x_v0[3] : llvm.array [4 x builtin.integer i64];
+        v41 = llvm.extract_value v40[1] : builtin.integer i64;
+        v147 = llvm.constant <builtin.integer <4: i64>> : builtin.integer i64;
+        v148 = llvm.mul v41, v147 <{nsw=false,nuw=false}>: builtin.integer i64;
+        v156 = llvm.constant <builtin.integer <6: i64>> : builtin.integer i64;
+        v158 = llvm.constant <builtin.integer <1: i64>> : builtin.integer i64;
+        v157 = llvm.constant <builtin.integer <6: i64>> : builtin.integer i64;
+        v153 = llvm.constant <builtin.integer <6: i64>> : builtin.integer i64;
+        v154 = llvm.mul v153, v148 <{nsw=false,nuw=false}>: builtin.integer i64;
+        v155 = llvm.mul v154, v38 <{nsw=false,nuw=false}>: builtin.integer i64;
+        v49 = llvm.extract_value x_v0[0] : llvm.ptr (0);
+        v50 = llvm.extract_value x_v0[1] : llvm.ptr (0);
+        v51 = llvm.extract_value x_v0[2] : builtin.integer i64;
+        v53 = llvm.undef : llvm.struct <{ llvm.ptr (0), llvm.ptr (0), builtin.integer i64, llvm.array [3 x builtin.integer i64], llvm.array [3 x builtin.integer i64] } : Unpacked>;
+        v54 = llvm.insert_value v53[0], v49 : llvm.struct <{ llvm.ptr (0), llvm.ptr (0), builtin.integer i64, llvm.array [3 x builtin.integer i64], llvm.array [3 x builtin.integer i64] } : Unpacked>;
+        v55 = llvm.insert_value v54[1], v50 : llvm.struct <{ llvm.ptr (0), llvm.ptr (0), builtin.integer i64, llvm.array [3 x builtin.integer i64], llvm.array [3 x builtin.integer i64] } : Unpacked>;
+        v57 = llvm.insert_value v55[2], v51 : llvm.struct <{ llvm.ptr (0), llvm.ptr (0), builtin.integer i64, llvm.array [3 x builtin.integer i64], llvm.array [3 x builtin.integer i64] } : Unpacked>;
+        v58 = llvm.undef : llvm.array [3 x builtin.integer i64];
+        v60 = llvm.insert_value v58[0], v38 : llvm.array [3 x builtin.integer i64];
+        v62 = llvm.insert_value v60[1], v148 : llvm.array [3 x builtin.integer i64];
+        v64 = llvm.insert_value v62[2], v156 : llvm.array [3 x builtin.integer i64];
+        v65 = llvm.insert_value v57[3], v64 : llvm.struct <{ llvm.ptr (0), llvm.ptr (0), builtin.integer i64, llvm.array [3 x builtin.integer i64], llvm.array [3 x builtin.integer i64] } : Unpacked>;
+        v66 = llvm.undef : llvm.array [3 x builtin.integer i64];
+        v68 = llvm.insert_value v66[0], v154 : llvm.array [3 x builtin.integer i64];
+        v70 = llvm.insert_value v68[1], v157 : llvm.array [3 x builtin.integer i64];
+        v72 = llvm.insert_value v70[2], v158 : llvm.array [3 x builtin.integer i64];
+        reshape1_out1_v73 = llvm.insert_value v65[4], v72 : llvm.struct <{ llvm.ptr (0), llvm.ptr (0), builtin.integer i64, llvm.array [3 x builtin.integer i64], llvm.array [3 x builtin.integer i64] } : Unpacked> !1;
+        v192 = llvm.constant <builtin.integer <0: i64>> : builtin.integer i64;
+        v74 = llvm.extract_value x_v0[3] : llvm.array [4 x builtin.integer i64];
+        v75 = llvm.extract_value v74[0] : builtin.integer i64;
+        v193 = llvm.constant <builtin.integer <1: i64>> : builtin.integer i64;
+        v77 = llvm.extract_value x_v0[3] : llvm.array [4 x builtin.integer i64];
+        v78 = llvm.extract_value v77[1] : builtin.integer i64;
+        v161 = llvm.mul v75, v78 <{nsw=false,nuw=false}>: builtin.integer i64;
+        v168 = llvm.constant <builtin.integer <24: i64>> : builtin.integer i64;
+        v170 = llvm.constant <builtin.integer <1: i64>> : builtin.integer i64;
+        v169 = llvm.constant <builtin.integer <24: i64>> : builtin.integer i64;
+        v166 = llvm.constant <builtin.integer <24: i64>> : builtin.integer i64;
+        v167 = llvm.mul v166, v161 <{nsw=false,nuw=false}>: builtin.integer i64;
+        v85 = llvm.extract_value x_v0[0] : llvm.ptr (0);
+        v86 = llvm.extract_value x_v0[1] : llvm.ptr (0);
+        v87 = llvm.extract_value x_v0[2] : builtin.integer i64;
+        v89 = llvm.undef : llvm.struct <{ llvm.ptr (0), llvm.ptr (0), builtin.integer i64, llvm.array [2 x builtin.integer i64], llvm.array [2 x builtin.integer i64] } : Unpacked>;
+        v90 = llvm.insert_value v89[0], v85 : llvm.struct <{ llvm.ptr (0), llvm.ptr (0), builtin.integer i64, llvm.array [2 x builtin.integer i64], llvm.array [2 x builtin.integer i64] } : Unpacked>;
+        v91 = llvm.insert_value v90[1], v86 : llvm.struct <{ llvm.ptr (0), llvm.ptr (0), builtin.integer i64, llvm.array [2 x builtin.integer i64], llvm.array [2 x builtin.integer i64] } : Unpacked>;
+        v93 = llvm.insert_value v91[2], v87 : llvm.struct <{ llvm.ptr (0), llvm.ptr (0), builtin.integer i64, llvm.array [2 x builtin.integer i64], llvm.array [2 x builtin.integer i64] } : Unpacked>;
+        v94 = llvm.undef : llvm.array [2 x builtin.integer i64];
+        v96 = llvm.insert_value v94[0], v161 : llvm.array [2 x builtin.integer i64];
+        v98 = llvm.insert_value v96[1], v168 : llvm.array [2 x builtin.integer i64];
+        v99 = llvm.insert_value v93[3], v98 : llvm.struct <{ llvm.ptr (0), llvm.ptr (0), builtin.integer i64, llvm.array [2 x builtin.integer i64], llvm.array [2 x builtin.integer i64] } : Unpacked>;
+        v100 = llvm.undef : llvm.array [2 x builtin.integer i64];
+        v102 = llvm.insert_value v100[0], v169 : llvm.array [2 x builtin.integer i64];
+        v104 = llvm.insert_value v102[1], v170 : llvm.array [2 x builtin.integer i64];
+        flatten1_out1_v105 = llvm.insert_value v99[4], v104 : llvm.struct <{ llvm.ptr (0), llvm.ptr (0), builtin.integer i64, llvm.array [2 x builtin.integer i64], llvm.array [2 x builtin.integer i64] } : Unpacked> !2;
+        v194 = llvm.constant <builtin.integer <0: i64>> : builtin.integer i64;
+        v106 = llvm.extract_value x_v0[3] : llvm.array [4 x builtin.integer i64];
+        v107 = llvm.extract_value v106[0] : builtin.integer i64;
+        v195 = llvm.constant <builtin.integer <1: i64>> : builtin.integer i64;
+        v109 = llvm.extract_value x_v0[3] : llvm.array [4 x builtin.integer i64];
+        v110 = llvm.extract_value v109[1] : builtin.integer i64;
+        v173 = llvm.mul v107, v110 <{nsw=false,nuw=false}>: builtin.integer i64;
+        v175 = llvm.constant <builtin.integer <4: i64>> : builtin.integer i64;
+        v176 = llvm.mul v173, v175 <{nsw=false,nuw=false}>: builtin.integer i64;
+        v185 = llvm.constant <builtin.integer <2: i64>> : builtin.integer i64;
+        v186 = llvm.constant <builtin.integer <3: i64>> : builtin.integer i64;
+        v189 = llvm.constant <builtin.integer <1: i64>> : builtin.integer i64;
+        v188 = llvm.constant <builtin.integer <3: i64>> : builtin.integer i64;
+        v187 = llvm.constant <builtin.integer <6: i64>> : builtin.integer i64;
+        v183 = llvm.constant <builtin.integer <6: i64>> : builtin.integer i64;
+        v184 = llvm.mul v183, v176 <{nsw=false,nuw=false}>: builtin.integer i64;
+        v119 = llvm.extract_value x_v0[0] : llvm.ptr (0);
+        v120 = llvm.extract_value x_v0[1] : llvm.ptr (0);
+        v121 = llvm.extract_value x_v0[2] : builtin.integer i64;
+        v123 = llvm.undef : llvm.struct <{ llvm.ptr (0), llvm.ptr (0), builtin.integer i64, llvm.array [3 x builtin.integer i64], llvm.array [3 x builtin.integer i64] } : Unpacked>;
+        v124 = llvm.insert_value v123[0], v119 : llvm.struct <{ llvm.ptr (0), llvm.ptr (0), builtin.integer i64, llvm.array [3 x builtin.integer i64], llvm.array [3 x builtin.integer i64] } : Unpacked>;
+        v125 = llvm.insert_value v124[1], v120 : llvm.struct <{ llvm.ptr (0), llvm.ptr (0), builtin.integer i64, llvm.array [3 x builtin.integer i64], llvm.array [3 x builtin.integer i64] } : Unpacked>;
+        v127 = llvm.insert_value v125[2], v121 : llvm.struct <{ llvm.ptr (0), llvm.ptr (0), builtin.integer i64, llvm.array [3 x builtin.integer i64], llvm.array [3 x builtin.integer i64] } : Unpacked>;
+        v128 = llvm.undef : llvm.array [3 x builtin.integer i64];
+        v130 = llvm.insert_value v128[0], v176 : llvm.array [3 x builtin.integer i64];
+        v132 = llvm.insert_value v130[1], v185 : llvm.array [3 x builtin.integer i64];
+        v134 = llvm.insert_value v132[2], v186 : llvm.array [3 x builtin.integer i64];
+        v135 = llvm.insert_value v127[3], v134 : llvm.struct <{ llvm.ptr (0), llvm.ptr (0), builtin.integer i64, llvm.array [3 x builtin.integer i64], llvm.array [3 x builtin.integer i64] } : Unpacked>;
+        v136 = llvm.undef : llvm.array [3 x builtin.integer i64];
+        v138 = llvm.insert_value v136[0], v187 : llvm.array [3 x builtin.integer i64];
+        v140 = llvm.insert_value v138[1], v188 : llvm.array [3 x builtin.integer i64];
+        v142 = llvm.insert_value v140[2], v189 : llvm.array [3 x builtin.integer i64];
+        reshape2_out1_v143 = llvm.insert_value v135[4], v142 : llvm.struct <{ llvm.ptr (0), llvm.ptr (0), builtin.integer i64, llvm.array [3 x builtin.integer i64], llvm.array [3 x builtin.integer i64] } : Unpacked> !3;
+        llvm.store *v25 <- reshape1_out1_v73 ;
+        llvm.store *v26 <- flatten1_out1_v105 ;
+        llvm.store *v27 <- reshape2_out1_v143 ;
+        llvm.return 
+    };
+    llvm.func @main: llvm.func <llvm.void (llvm.ptr (0), llvm.ptr (0)) variadic = false>
+      [] 
+    {
+      ^entry_block3v1(v196: llvm.ptr (0), v197: llvm.ptr (0)):
+        v198 = llvm.gep <llvm.ptr (0)> (v196)[Constant(0)] : llvm.ptr (0);
+        v199 = llvm.load v198  : llvm.ptr (0);
+        v200 = llvm.load v199  : llvm.struct <{ llvm.ptr (0), llvm.ptr (0), builtin.integer i64, llvm.array [4 x builtin.integer i64], llvm.array [4 x builtin.integer i64] } : Unpacked>;
+        v201 = llvm.gep <llvm.ptr (0)> (v197)[Constant(0)] : llvm.ptr (0);
+        v202 = llvm.load v201  : llvm.ptr (0);
+        v203 = llvm.gep <llvm.ptr (0)> (v197)[Constant(1)] : llvm.ptr (0);
+        v204 = llvm.load v203  : llvm.ptr (0);
+        v205 = llvm.gep <llvm.ptr (0)> (v197)[Constant(2)] : llvm.ptr (0);
+        v206 = llvm.load v205  : llvm.ptr (0);
+        v207 = llvm.call @model (v200, v202, v204, v206) : llvm.func <llvm.void (llvm.struct <{ llvm.ptr (0), llvm.ptr (0), builtin.integer i64, llvm.array [4 x builtin.integer i64], llvm.array [4 x builtin.integer i64] } : Unpacked>, llvm.ptr (0), llvm.ptr (0), llvm.ptr (0)) variadic = false>;
+        llvm.return 
+    }
+}
+
+outlined_attributes:
+!0 = [builtin_given_names = builtin.given_names [x]]
+!1 = [builtin_given_names = builtin.given_names [reshape1_out1]]
+!2 = [builtin_given_names = builtin.given_names [flatten1_out1]]
+!3 = [builtin_given_names = builtin.given_names [reshape2_out1]]

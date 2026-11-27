@@ -48,7 +48,9 @@ use pliron_llvm::{
 use pliron_tensor::{
     memref::{
         attributes::DenseElementsAttr,
-        op_interfaces::{TransposeOpInterface, reduced_shape},
+        op_interfaces::{
+            DynamicDimensionOperandsOp, ReshapeOpInterface, TransposeOpInterface, reduced_shape,
+        },
         type_interfaces::{DenseElementTypeHandle, Dimension, MultiDimensionalType, ShapedType},
     },
     tensor::{
@@ -65,20 +67,17 @@ use pliron_tensor::{
     },
 };
 
-use crate::onnx::ops::{
-    AddOp, BroadcastableBinaryOpInterface, CastOp, ConstantOp, DivOp, ExpOp, MatMulOp, MulOp,
-    ReduceMaxOp, ReduceOpInterface, ReduceSumOp, ReluOp, ReshapeOp, SubOp, TransposeOp,
-    matmul_shapes,
+use crate::onnx::{
+    dim_sizes::{gen_broadcast_dim_size, gen_broadcast_dynamic_dim_sizes, gen_dim_size},
+    ops::{
+        AddOp, BroadcastableBinaryOpInterface, CastOp, ConstantOp, DivOp, ExpOp, MatMulOp, MulOp,
+        ReduceMaxOp, ReduceOpInterface, ReduceSumOp, ReluOp, ReshapeOp, SubOp, TransposeOp,
+        matmul_shapes,
+    },
 };
 
 #[derive(Debug, thiserror::Error)]
 pub enum OnnxToTensorErr {
-    #[error(
-        "ONNX lowering needs runtime dimensions for result type {0}, which this entry point does not yet provide"
-    )]
-    DynamicResultType(String),
-    #[error("ONNX lowering does not support the dynamic operand type {0}")]
-    DynamicOperandType(String),
     #[error("cannot lower {op} with operand types {lhs} and {rhs}")]
     UnsupportedBinary {
         op: String,
@@ -458,10 +457,7 @@ impl ToTensorDialect for ReluOp {
         let input_type = input.get_type(ctx);
         let input_tensor_type = ranked_tensor_type(ctx, input);
         let (tensor, tensor_type) = match input_tensor_type {
-            Some(tensor_type) => {
-                require_static_result(ctx, self, tensor_type)?;
-                (input, tensor_type)
-            }
+            Some(tensor_type) => (input, tensor_type),
             None => {
                 let tensor_type = RankedTensorType::get(ctx, input_type, vec![]);
                 let splat = SplatOp::new(ctx, input, vec![], tensor_type);
@@ -470,9 +466,13 @@ impl ToTensorDialect for ReluOp {
             }
         };
 
-        let element_type = tensor_type.deref(ctx).element_type();
+        let (element_type, shape) = {
+            let tensor_type = tensor_type.deref(ctx);
+            (tensor_type.element_type(), tensor_type.shape().clone())
+        };
         let zero = zero_scalar(ctx, rewriter, element_type)?;
-        let zeros = SplatOp::new(ctx, zero, vec![], tensor_type);
+        let dynamic_dims = gen_broadcast_dynamic_dim_sizes(ctx, rewriter, &shape, &[tensor]);
+        let zeros = SplatOp::new(ctx, zero, dynamic_dims, tensor_type);
         rewriter.append_op(ctx, &zeros);
         let max = TensorMaxOp::new(ctx, tensor, zeros.get_result(ctx));
         rewriter.append_op(ctx, &max);
@@ -591,16 +591,18 @@ impl ToTensorDialect for ReduceSumOp {
     }
 }
 
-/// Lowers `onnx.reshape` with a static result shape to `tensor.reshape`.
+/// Lowers `onnx.reshape` to `tensor.reshape`.
 ///
 /// ```text
 /// %r = onnx.reshape %t to tensor<2x3xf32>   // %t: tensor<6xf32>
+/// %q = onnx.reshape %u, %n to tensor<?x3xf32>   // %u: tensor<?xf32>
 /// ```
 ///
 /// becomes:
 ///
 /// ```text
 /// %r = tensor.reshape %t : tensor<2x3xf32>
+/// %q = tensor.reshape %u, %n : tensor<?x3xf32>
 /// ```
 #[op_interface_impl]
 impl ToTensorDialect for ReshapeOp {
@@ -611,8 +613,12 @@ impl ToTensorDialect for ReshapeOp {
         _operands_info: &OperandsInfo,
     ) -> Result<()> {
         let result_type = TypedHandle::from_handle(self.result_type(ctx), ctx)?;
-        require_static_result(ctx, self, result_type)?;
-        let op = TensorReshapeOp::new(ctx, self.get_operand(ctx), vec![], result_type);
+        let op = TensorReshapeOp::new(
+            ctx,
+            self.get_source(ctx),
+            self.get_dynamic_dimensions(ctx),
+            result_type,
+        );
         rewriter.append_op(ctx, &op);
         rewriter.replace_operation(ctx, self.get_operation(), op.get_operation());
         Ok(())
@@ -674,13 +680,9 @@ impl ToTensorDialect for MatMulOp {
         _operands_info: &OperandsInfo,
     ) -> Result<()> {
         let result_type = TypedHandle::<RankedTensorType>::from_handle(self.result_type(ctx), ctx)?;
-        require_static_result(ctx, self, result_type)?;
         let (lhs, rhs) = (self.lhs(ctx), self.rhs(ctx));
         let lhs_type = ranked_tensor_type(ctx, lhs).expect("onnx.matmul operands are tensors");
         let rhs_type = ranked_tensor_type(ctx, rhs).expect("onnx.matmul operands are tensors");
-        // The lowering builds its intermediate shapes from the operand shapes.
-        require_static_operand(ctx, self, lhs_type)?;
-        require_static_operand(ctx, self, rhs_type)?;
         let shapes = matmul_shapes(lhs_type.deref(ctx).shape(), rhs_type.deref(ctx).shape())
             .expect("the verifier checks that the onnx.matmul shapes are compatible");
         let element_type = result_type.deref(ctx).element_type();
@@ -688,20 +690,55 @@ impl ToTensorDialect for MatMulOp {
             RankedTensorType::get(ctx, element_type, shape.to_vec())
         };
 
-        // Promote vectors to matrices, then give both operands the same batch dimensions.
-        let lhs_matrix = tensor_type(ctx, &shapes.lhs_matrix);
-        let lhs = reshape_to(ctx, rewriter, lhs, lhs_matrix);
+        // Promote vectors to matrices.
+        let lhs_matrix_type = tensor_type(ctx, &shapes.lhs_matrix);
+        let lhs = reshape_to(ctx, rewriter, lhs, lhs_matrix_type);
+        let rhs_matrix_type = tensor_type(ctx, &shapes.rhs_matrix);
+        let rhs = reshape_to(ctx, rewriter, rhs, rhs_matrix_type);
+        let matrices = (lhs, rhs);
+        // The row dimension of a matrix, followed by its column dimension.
+        let lhs_rows = shapes.lhs_matrix.len() - 2;
+        let rhs_rows = shapes.rhs_matrix.len() - 2;
+
+        // Give both operands the same batch dimensions.
         let lhs_batched = tensor_type(ctx, &shapes.lhs_batched);
-        let lhs = broadcast_to_result(ctx, rewriter, lhs, lhs_batched)?;
-        let rhs_matrix = tensor_type(ctx, &shapes.rhs_matrix);
-        let rhs = reshape_to(ctx, rewriter, rhs, rhs_matrix);
+        let lhs = if ranked_tensor_type(ctx, lhs) == Some(lhs_batched) {
+            lhs
+        } else {
+            let dynamic_dims = gen_matmul_dynamic_dim_sizes(
+                ctx,
+                rewriter,
+                &shapes.lhs_batched,
+                matrices,
+                ((lhs, lhs_rows), (lhs, lhs_rows + 1)),
+            );
+            broadcast_to(ctx, rewriter, lhs, dynamic_dims, lhs_batched)
+        };
         let rhs_batched = tensor_type(ctx, &shapes.rhs_batched);
-        let rhs = broadcast_to_result(ctx, rewriter, rhs, rhs_batched)?;
+        let rhs = if ranked_tensor_type(ctx, rhs) == Some(rhs_batched) {
+            rhs
+        } else {
+            let dynamic_dims = gen_matmul_dynamic_dim_sizes(
+                ctx,
+                rewriter,
+                &shapes.rhs_batched,
+                matrices,
+                ((rhs, rhs_rows), (rhs, rhs_rows + 1)),
+            );
+            broadcast_to(ctx, rewriter, rhs, dynamic_dims, rhs_batched)
+        };
 
         // The tensor matrix products add to an accumulator, which is zero here.
         let result_batched_type = tensor_type(ctx, &shapes.result_batched);
         let zero = zero_scalar(ctx, rewriter, element_type)?;
-        let accum = SplatOp::new(ctx, zero, vec![], result_batched_type);
+        let dynamic_dims = gen_matmul_dynamic_dim_sizes(
+            ctx,
+            rewriter,
+            &shapes.result_batched,
+            matrices,
+            ((matrices.0, lhs_rows), (matrices.1, rhs_rows + 1)),
+        );
+        let accum = SplatOp::new(ctx, zero, dynamic_dims, result_batched_type);
         rewriter.append_op(ctx, &accum);
         let accum = accum.get_result(ctx);
 
@@ -777,22 +814,33 @@ fn lower_binary_op<TensorOp: Op, FloatOp: Op, IntegerOp: Op>(
     let rhs_tensor = ranked_tensor_type(ctx, rhs);
     let result = match (lhs_tensor, rhs_tensor) {
         (Some(_), Some(_)) => {
-            let result_tensor = TypedHandle::from_handle(result_type, ctx)?;
-            require_static_result(ctx, source, result_tensor)?;
-            let lhs = broadcast_to_result(ctx, rewriter, lhs, result_tensor)?;
-            let rhs = broadcast_to_result(ctx, rewriter, rhs, result_tensor)?;
-            append_binary(ctx, rewriter, tensor_op, lhs, rhs)
+            let result_tensor = TypedHandle::<RankedTensorType>::from_handle(result_type, ctx)?;
+            let (lhs, rhs) =
+                if lhs_tensor == Some(result_tensor) && rhs_tensor == Some(result_tensor) {
+                    (lhs, rhs)
+                } else {
+                    let result_shape = result_tensor.deref(ctx).shape().clone();
+                    let dynamic_dims =
+                        gen_broadcast_dynamic_dim_sizes(ctx, rewriter, &result_shape, &[lhs, rhs]);
+                    (
+                        broadcast_to_result(ctx, rewriter, lhs, &dynamic_dims, result_tensor),
+                        broadcast_to_result(ctx, rewriter, rhs, &dynamic_dims, result_tensor),
+                    )
+                };
+            gen_binary(ctx, rewriter, tensor_op, lhs, rhs)
         }
         (Some(_), None) | (None, Some(_)) => {
-            let result_tensor = TypedHandle::from_handle(result_type, ctx)?;
-            require_static_result(ctx, source, result_tensor)?;
+            let result_tensor = TypedHandle::<RankedTensorType>::from_handle(result_type, ctx)?;
             let (tensor, scalar) = if lhs_tensor.is_some() {
                 (lhs, rhs)
             } else {
                 (rhs, lhs)
             };
-            let tensor = broadcast_to_result(ctx, rewriter, tensor, result_tensor)?;
-            let splat = SplatOp::new(ctx, scalar, vec![], result_tensor);
+            let result_shape = result_tensor.deref(ctx).shape().clone();
+            let dynamic_dims =
+                gen_broadcast_dynamic_dim_sizes(ctx, rewriter, &result_shape, &[tensor]);
+            let tensor = broadcast_to_result(ctx, rewriter, tensor, &dynamic_dims, result_tensor);
+            let splat = SplatOp::new(ctx, scalar, dynamic_dims, result_tensor);
             let scalar_tensor = splat.get_result(ctx);
             rewriter.append_op(ctx, &splat);
             // Keep the operand order of the source operation.
@@ -801,7 +849,7 @@ fn lower_binary_op<TensorOp: Op, FloatOp: Op, IntegerOp: Op>(
             } else {
                 (scalar_tensor, tensor)
             };
-            append_binary(ctx, rewriter, tensor_op, lhs, rhs)
+            gen_binary(ctx, rewriter, tensor_op, lhs, rhs)
         }
         (None, None) => {
             let lhs_type = lhs.get_type(ctx);
@@ -809,11 +857,11 @@ fn lower_binary_op<TensorOp: Op, FloatOp: Op, IntegerOp: Op>(
             if type_impls::<dyn FloatTypeInterface>(&*lhs_type.deref(ctx))
                 && type_impls::<dyn FloatTypeInterface>(&*rhs_type.deref(ctx))
             {
-                append_binary(ctx, rewriter, float_op, lhs, rhs)
+                gen_binary(ctx, rewriter, float_op, lhs, rhs)
             } else if lhs_type.deref(ctx).is::<IntegerType>()
                 && rhs_type.deref(ctx).is::<IntegerType>()
             {
-                append_binary(ctx, rewriter, integer_op, lhs, rhs)
+                gen_binary(ctx, rewriter, integer_op, lhs, rhs)
             } else {
                 return Err(input_error!(
                     source.loc(ctx),
@@ -852,11 +900,8 @@ fn lower_reduce(
     identity: fn(&mut Context, &mut DialectConversionRewriter, TypeHandle) -> Result<Value>,
 ) -> Result<()> {
     let result_type = TypedHandle::<RankedTensorType>::from_handle(source.result_type(ctx), ctx)?;
-    require_static_result(ctx, source, result_type)?;
     let input = source.get_operand(ctx);
     let input_type = ranked_tensor_type(ctx, input).expect("onnx reductions have a tensor input");
-    // The accumulator shape comes from the input shape.
-    require_static_operand(ctx, source, input_type)?;
 
     let reduced_dims = source.reduced_dims(ctx);
     let (element_type, accum_shape) = {
@@ -866,9 +911,11 @@ fn lower_reduce(
             reduced_shape(input_type.shape(), &reduced_dims),
         )
     };
-    let accum_type = RankedTensorType::get(ctx, element_type, accum_shape);
     let init = identity(ctx, rewriter, element_type)?;
-    let accum = SplatOp::new(ctx, init, vec![], accum_type);
+    // The accumulator has the size of each unreduced input dimension.
+    let dynamic_dims = gen_broadcast_dynamic_dim_sizes(ctx, rewriter, &accum_shape, &[input]);
+    let accum_type = RankedTensorType::get(ctx, element_type, accum_shape);
+    let accum = SplatOp::new(ctx, init, dynamic_dims, accum_type);
     rewriter.append_op(ctx, &accum);
 
     let reduce = TensorReduceOp::new(ctx, kind, reduced_dims, input, accum.get_result(ctx));
@@ -878,8 +925,8 @@ fn lower_reduce(
     Ok(())
 }
 
-/// Build the binary operation `new_op(lhs, rhs)`, append it, and return its result.
-fn append_binary<T: Op>(
+/// Generate the binary operation `new_op(lhs, rhs)` and return its result.
+fn gen_binary<T: Op>(
     ctx: &mut Context,
     rewriter: &mut DialectConversionRewriter,
     new_op: fn(&mut Context, Value, Value) -> T,
@@ -899,63 +946,127 @@ fn ranked_tensor_type(
     TypedHandle::from_handle(value.get_type(ctx), ctx).ok()
 }
 
-fn require_static_result(
-    ctx: &Context,
-    op: &dyn Op,
-    result: TypedHandle<RankedTensorType>,
-) -> Result<()> {
-    if result.deref(ctx).num_dynamic_dimensions() != 0 {
-        let result_type: TypeHandle = result.into();
-        return Err(input_error!(
-            op.loc(ctx),
-            OnnxToTensorErr::DynamicResultType(result_type.disp(ctx).to_string())
-        ));
-    }
-    Ok(())
-}
-
-fn require_static_operand(
-    ctx: &Context,
-    op: &dyn Op,
-    operand: TypedHandle<RankedTensorType>,
-) -> Result<()> {
-    if operand.deref(ctx).num_dynamic_dimensions() != 0 {
-        let operand_type: TypeHandle = operand.into();
-        return Err(input_error!(
-            op.loc(ctx),
-            OnnxToTensorErr::DynamicOperandType(operand_type.disp(ctx).to_string())
-        ));
-    }
-    Ok(())
-}
-
+/// Broadcast `value` to `result_type`, unless `value` already has that type.
+///
+/// `result_type`'s dynamic dimension sizes are set to `dynamic_dims`.
 fn broadcast_to_result(
     ctx: &mut Context,
     rewriter: &mut DialectConversionRewriter,
-    value: pliron::value::Value,
+    value: Value,
+    dynamic_dims: &[Value],
     result_type: TypedHandle<RankedTensorType>,
-) -> Result<pliron::value::Value> {
-    let value_type = ranked_tensor_type(ctx, value).expect("caller supplies a tensor");
-    if value_type == result_type {
-        return Ok(value);
+) -> Value {
+    if ranked_tensor_type(ctx, value) == Some(result_type) {
+        return value;
     }
-    let broadcast = TensorBroadcastOp::new(ctx, value, vec![], result_type);
-    let result = broadcast.get_result(ctx);
-    rewriter.append_op(ctx, &broadcast);
-    Ok(result)
+    broadcast_to(ctx, rewriter, value, dynamic_dims.to_vec(), result_type)
 }
 
-/// Reshape `value` to `result_type`.
+/// Broadcast `value` to `result_type`.
+///
+/// `result_type`'s dynamic dimension sizes are set to `dynamic_dims`.
+fn broadcast_to(
+    ctx: &mut Context,
+    rewriter: &mut DialectConversionRewriter,
+    value: Value,
+    dynamic_dims: Vec<Value>,
+    result_type: TypedHandle<RankedTensorType>,
+) -> Value {
+    let broadcast = TensorBroadcastOp::new(ctx, value, dynamic_dims, result_type);
+    let result = broadcast.get_result(ctx);
+    rewriter.append_op(ctx, &broadcast);
+    result
+}
+
+/// Generate code for the dynamic dimension sizes of the batched matrix `shape` and return them.
+///
+/// The code computes:
+/// - a batch dimension size as the broadcast of the aligned `opd_matrices` batch dimension sizes
+/// - the row or column dimension size as the size of `row_dim` or `col_dim`
+fn gen_matmul_dynamic_dim_sizes(
+    ctx: &mut Context,
+    rewriter: &mut DialectConversionRewriter,
+    shape: &[Dimension],
+    opd_matrices: (Value, Value),
+    // (tensor, dimension) pairs
+    (row_dim, col_dim): ((Value, usize), (Value, usize)),
+) -> Vec<Value> {
+    let batch_rank = shape.len() - 2;
+    let matrix_batch_rank = |ctx: &Context, matrix: Value| {
+        ranked_tensor_type(ctx, matrix)
+            .expect("a matrix product operand is a tensor")
+            .deref(ctx)
+            .rank()
+            - 2
+    };
+    let matrix_batch_ranks = [
+        (opd_matrices.0, matrix_batch_rank(ctx, opd_matrices.0)),
+        (opd_matrices.1, matrix_batch_rank(ctx, opd_matrices.1)),
+    ];
+    let dynamic = shape
+        .iter()
+        .enumerate()
+        .filter(|(_, size)| matches!(size, Dimension::Dynamic))
+        .map(|(dim, _)| dim)
+        .collect::<Vec<_>>();
+    dynamic
+        .into_iter()
+        .map(|dim| match dim.checked_sub(batch_rank) {
+            Some(0) => gen_dim_size(ctx, rewriter, row_dim.0, row_dim.1),
+            Some(1) => gen_dim_size(ctx, rewriter, col_dim.0, col_dim.1),
+            Some(_) => unreachable!("a batched matrix has only two matrix dimensions"),
+            None => {
+                // The batch dimensions of each matrix are aligned with the trailing
+                // batch dimensions of `shape`.
+                let candidates = matrix_batch_ranks
+                    .iter()
+                    .filter_map(|&(matrix, matrix_batch_rank)| {
+                        (dim + matrix_batch_rank)
+                            .checked_sub(batch_rank)
+                            .map(|matrix_dim| (matrix, matrix_dim))
+                    })
+                    .collect::<Vec<_>>();
+                gen_broadcast_dim_size(ctx, rewriter, &candidates)
+            }
+        })
+        .collect()
+}
+
+/// Reshape `value` to `result_type`, unless `value` already has that type.
+///
+/// Only static size 1 dimensions can be inserted or removed.
 fn reshape_to(
     ctx: &mut Context,
     rewriter: &mut DialectConversionRewriter,
     value: Value,
     result_type: TypedHandle<RankedTensorType>,
 ) -> Value {
-    if ranked_tensor_type(ctx, value) == Some(result_type) {
+    let value_type = ranked_tensor_type(ctx, value).expect("only a tensor can be reshaped");
+    if value_type == result_type {
         return value;
     }
-    let reshape = TensorReshapeOp::new(ctx, value, vec![], result_type);
+    let not_one = |shape: &[Dimension]| {
+        shape
+            .iter()
+            .enumerate()
+            .filter(|(_, size)| !matches!(size, Dimension::Static(1)))
+            .map(|(dim, size)| (dim, size.clone()))
+            .collect::<Vec<_>>()
+    };
+    let value_dims = not_one(value_type.deref(ctx).shape());
+    let result_dims = not_one(result_type.deref(ctx).shape());
+    assert_eq!(
+        value_dims.len(),
+        result_dims.len(),
+        "reshape_to can only insert or remove static size 1 dimensions"
+    );
+    let dynamic_dims = value_dims
+        .iter()
+        .zip(&result_dims)
+        .filter(|(_, (_, result_size))| matches!(result_size, Dimension::Dynamic))
+        .map(|((value_dim, _), _)| gen_dim_size(ctx, rewriter, value, *value_dim))
+        .collect();
+    let reshape = TensorReshapeOp::new(ctx, value, dynamic_dims, result_type);
     rewriter.append_op(ctx, &reshape);
     reshape.get_result(ctx)
 }

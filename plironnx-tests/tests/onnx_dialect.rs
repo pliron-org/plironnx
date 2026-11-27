@@ -231,3 +231,146 @@ fn exp_and_reduce_special_values() {
     assert_eq!(jit::read_output::<i32>(&si, &[1, 3]), [i32::MAX, 1, 0]);
     assert_eq!(jit::read_output::<u32>(&mu, &[2]), [7, u32::MAX]);
 }
+
+/// Row-major `[m, k] x [k, n]` matrix product.
+fn matmul_reference(lhs: &[f32], rhs: &[f32], (m, k, n): (usize, usize, usize)) -> Vec<f32> {
+    (0..m)
+        .flat_map(|i| (0..n).map(move |j| (0..k).map(|l| lhs[i * k + l] * rhs[l * n + j]).sum()))
+        .collect()
+}
+
+/// Check that one compilation of matrix products with a dynamic batch dimension
+/// gives the product of each batch for several batch sizes:
+/// - a batched lhs with an unbatched rhs to broadcast
+/// - a vector lhs to broadcast and reshape, with a batched rhs
+/// - a batched lhs with a batched rhs, with equal dynamic batch sizes
+#[test]
+fn matmul_dynamic_batch() {
+    let ir = r#"
+    builtin.module @onnx_module
+    {
+    ^block1():
+        builtin.func @model: builtin.function <(tensor.ranked <?x2x3 : builtin.fp32 >, tensor.ranked <3x4 : builtin.fp32 >, tensor.ranked <3 : builtin.fp32 >, tensor.ranked <?x3x4 : builtin.fp32 >) -> (tensor.ranked <?x2x4 : builtin.fp32 >, tensor.ranked <?x4 : builtin.fp32 >, tensor.ranked <?x2x4 : builtin.fp32 >)>
+        {
+        ^entry(a: tensor.ranked <?x2x3 : builtin.fp32 >, w: tensor.ranked <3x4 : builtin.fp32 >, v: tensor.ranked <3 : builtin.fp32 >, b: tensor.ranked <?x3x4 : builtin.fp32 >):
+            p = onnx.matmul a, w : tensor.ranked <?x2x4 : builtin.fp32 >;
+            q = onnx.matmul v, b : tensor.ranked <?x4 : builtin.fp32 >;
+            r = onnx.matmul a, b : tensor.ranked <?x2x4 : builtin.fp32 >;
+            onnx.return p, q, r
+        }
+    }
+    "#;
+    let compiled = jit::compile_ir(ir);
+    let values = |len: usize, scale: f32| (0..len).map(|i| (i as f32 - 5.0) * scale).collect();
+    let w: Vec<f32> = values(12, 0.25);
+    let v: Vec<f32> = values(3, 1.5);
+    for batch in [1, 3] {
+        let a: Vec<f32> = values(batch * 6, 0.5);
+        let b: Vec<f32> = values(batch * 12, -0.75);
+        let data = [
+            TensorData::new(a.clone(), [batch, 2, 3]),
+            TensorData::new(w.clone(), [3, 4]),
+            TensorData::new(v.clone(), [3]),
+            TensorData::new(b.clone(), [batch, 3, 4]),
+        ];
+        let descriptors = data.each_ref().map(jit::build_input_descriptor::<f32>);
+        let mut outputs = [3, 2, 3].map(jit::build_empty_output_descriptor);
+        let [p, q, r] = &mut outputs;
+        compiled.call(
+            &descriptors.each_ref().map(|descriptor| descriptor.as_ptr()),
+            &[p.as_mut_ptr(), q.as_mut_ptr(), r.as_mut_ptr()],
+        );
+
+        let a_batches = a.chunks(6);
+        let b_batches = b.chunks(12);
+        let expected_p: Vec<f32> = a_batches
+            .clone()
+            .flat_map(|a| matmul_reference(a, &w, (2, 3, 4)))
+            .collect();
+        let expected_q: Vec<f32> = b_batches
+            .clone()
+            .flat_map(|b| matmul_reference(&v, b, (1, 3, 4)))
+            .collect();
+        let expected_r: Vec<f32> = a_batches
+            .zip(b_batches)
+            .flat_map(|(a, b)| matmul_reference(a, b, (2, 3, 4)))
+            .collect();
+        assert_eq!(jit::read_output::<f32>(p, &[batch, 2, 4]), expected_p);
+        assert_eq!(jit::read_output::<f32>(q, &[batch, 4]), expected_q);
+        assert_eq!(jit::read_output::<f32>(r, &[batch, 2, 4]), expected_r);
+    }
+}
+
+/// Check that one compilation of broadcasts to a dynamic number of rows gives the
+/// elementwise results for several numbers of rows:
+/// - a scalar to splat to the rows
+/// - a row vector lhs to broadcast to the rows
+/// - a column with a dynamic number of rows to broadcast along the row
+/// - a sum along each row without `keepdims`, with a result to reshape
+#[test]
+fn broadcast_dynamic_rows() {
+    let ir = r#"
+    builtin.module @onnx_module
+    {
+    ^block1():
+        builtin.func @model: builtin.function <(tensor.ranked <?x3 : builtin.fp32 >, builtin.fp32, tensor.ranked <3 : builtin.fp32 >, tensor.ranked <?x1 : builtin.fp32 >) -> (tensor.ranked <?x3 : builtin.fp32 >, tensor.ranked <?x3 : builtin.fp32 >, tensor.ranked <?x3 : builtin.fp32 >, tensor.ranked <? : builtin.fp32 >)>
+        {
+        ^entry(x: tensor.ranked <?x3 : builtin.fp32 >, s: builtin.fp32, row: tensor.ranked <3 : builtin.fp32 >, column: tensor.ranked <?x1 : builtin.fp32 >):
+            shifted = onnx.add x, s : tensor.ranked <?x3 : builtin.fp32 >;
+            difference = onnx.sub row, x : tensor.ranked <?x3 : builtin.fp32 >;
+            scaled = onnx.mul x, column : tensor.ranked <?x3 : builtin.fp32 >;
+            sums = onnx.reduce_sum x [1] keepdims=false : tensor.ranked <? : builtin.fp32 >;
+            onnx.return shifted, difference, scaled, sums
+        }
+    }
+    "#;
+    let compiled = jit::compile_ir(ir);
+    let s = 0.5f32;
+    let row = [10.0f32, 20.0, 30.0];
+    for rows in [1, 4] {
+        let x: Vec<f32> = (0..rows * 3).map(|i| i as f32 * 1.25).collect();
+        let column: Vec<f32> = (0..rows).map(|i| i as f32 + 2.0).collect();
+        let x_data = TensorData::new(x.clone(), [rows, 3]);
+        let row_data = TensorData::new(row.to_vec(), [3]);
+        let column_data = TensorData::new(column.clone(), [rows, 1]);
+        let x_descriptor = jit::build_input_descriptor::<f32>(&x_data);
+        let row_descriptor = jit::build_input_descriptor::<f32>(&row_data);
+        let column_descriptor = jit::build_input_descriptor::<f32>(&column_data);
+        let mut outputs = [2, 2, 2, 1].map(jit::build_empty_output_descriptor);
+        let [shifted, difference, scaled, sums] = &mut outputs;
+        compiled.call(
+            &[
+                x_descriptor.as_ptr(),
+                (&raw const s).cast(),
+                row_descriptor.as_ptr(),
+                column_descriptor.as_ptr(),
+            ],
+            &[
+                shifted.as_mut_ptr(),
+                difference.as_mut_ptr(),
+                scaled.as_mut_ptr(),
+                sums.as_mut_ptr(),
+            ],
+        );
+
+        let expected_shifted: Vec<f32> = x.iter().map(|x| x + s).collect();
+        let expected_difference: Vec<f32> =
+            x.iter().enumerate().map(|(i, x)| row[i % 3] - x).collect();
+        let expected_scaled: Vec<f32> = x
+            .iter()
+            .enumerate()
+            .map(|(i, x)| x * column[i / 3])
+            .collect();
+        let expected_sums: Vec<f32> = x.chunks(3).map(|row| row.iter().sum()).collect();
+        assert_eq!(
+            jit::read_output::<f32>(shifted, &[rows, 3]),
+            expected_shifted
+        );
+        assert_eq!(
+            jit::read_output::<f32>(difference, &[rows, 3]),
+            expected_difference
+        );
+        assert_eq!(jit::read_output::<f32>(scaled, &[rows, 3]), expected_scaled);
+        assert_eq!(jit::read_output::<f32>(sums, &[rows]), expected_sums);
+    }
+}

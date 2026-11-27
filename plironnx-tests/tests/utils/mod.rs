@@ -17,7 +17,6 @@ use pliron::{
     result::ExpectOk,
 };
 use pliron_common_dialects::cf::to_llvm::CFToLLVM;
-use pliron_llvm::builtin_to_llvm::BuiltinToLLVMConversion;
 use pliron_tensor::{
     memref::conversions::MemrefToCF,
     tensor::{bufferize::bufferize, memory_management::MallocFreeTMM},
@@ -58,7 +57,6 @@ pub fn assert_ir_snapshots(input: impl AsRef<Path>, expect_files: [&str; 3]) {
         .next()
         .expect("ONNX test model must define a model function");
     let abi = lower_model_outputs(ctx, model).expect_ok(ctx);
-    apply_dialect_conversion(ctx, &mut BuiltinToLLVMConversion, root).expect_ok(ctx);
     bufferize(&mut MallocFreeTMM, root, ctx).expect_ok(ctx);
     apply_dialect_conversion(ctx, &mut MemrefToCF, root).expect_ok(ctx);
     apply_dialect_conversion(ctx, &mut CFToLLVM, root).expect_ok(ctx);

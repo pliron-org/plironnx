@@ -5,6 +5,7 @@
 
 pub mod attributes;
 pub mod conversions;
+pub mod dim_sizes;
 pub mod entrypoint_abi;
 pub mod from_onnx_graph;
 pub mod ops;

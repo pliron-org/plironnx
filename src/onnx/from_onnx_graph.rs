@@ -37,6 +37,7 @@ use pliron::{
 
 use crate::onnx::{
     attributes::{constant_value_attr, constant_value_attr_from_bytes},
+    dim_sizes::DimSizeProduct,
     ops::{
         AddOp, CastOp, ConstantOp, DivOp, ExpOp, MatMulOp, MulOp, ReduceMaxOp, ReduceSumOp, ReluOp,
         ReshapeOp, ReturnOp, SubOp, TransposeOp, matmul_shapes, onnx_reduced_shape,
@@ -80,7 +81,10 @@ pub enum FromOnnxGraphErr {
     NotAMatrix(String, String),
     #[error("The node `{0}` needs a compile-time reshape shape")]
     DynamicReshapeShape(String),
-    #[error("The node `{node}` reshapes to {result}, which has a dynamic extent")]
+    #[error(
+        "The node `{node}` reshapes to {result}, but the sizes of its dynamic dimensions \
+         cannot be computed"
+    )]
     DynamicReshapeResult { node: String, result: String },
     #[error("The node `{0}` divides unsigned integers, which is not supported")]
     UnsignedIntegerDiv(String),
@@ -110,7 +114,7 @@ pub enum FromOnnxGraphErr {
         result: String,
     },
     #[error(
-        "The node `{node}` declares a result extent {declared}, but its operands give {inferred}"
+        "The node `{node}` declares a result dimension size {declared}, but its operands give {inferred}"
     )]
     ShapeConflict {
         node: String,
@@ -333,7 +337,7 @@ fn build_node(
             let lhs = resolve_operand(ctx, ins, scopes, &matmul.inputs[0], &matmul.name)?;
             let rhs = resolve_operand(ctx, ins, scopes, &matmul.inputs[1], &matmul.name)?;
             let declared = arg_type_to_type(ctx, &matmul.outputs[0].ty)?;
-            let result = append_matmul(ctx, ins, node, lhs, rhs, declared)?;
+            let result = gen_matmul(ctx, ins, node, lhs, rhs, declared)?;
             Ok(vec![result])
         }
 
@@ -360,11 +364,11 @@ fn build_node(
                 &linear.name,
             )?;
             let declared = arg_type_to_type(ctx, &linear.outputs[0].ty)?;
-            let product = append_matmul(ctx, ins, node, input, weight, declared)?;
+            let product = gen_matmul(ctx, ins, node, input, weight, declared)?;
             let result = match linear.inputs.get(2) {
                 Some(bias) if !matches!(bias.value_source, ValueSource::Optional) => {
                     let bias = resolve_operand(ctx, ins, scopes, bias, &linear.name)?;
-                    append_binary(ctx, ins, node, product, bias, declared, AddOp::new)?
+                    gen_binary(ctx, ins, node, product, bias, declared, AddOp::new)?
                 }
                 _ => product,
             };
@@ -398,9 +402,9 @@ fn build_node(
             let dtype = arg_dtype(&gemm.outputs[0].ty)
                 .expect("a Gemm result must be a tensor with an element type");
 
-            let product = append_matmul(ctx, ins, node, lhs, rhs, declared)?;
+            let product = gen_matmul(ctx, ins, node, lhs, rhs, declared)?;
             let product_ty = product.get_type(ctx);
-            let mut result = append_scaled(ctx, ins, node, (product, dtype), config.alpha)?;
+            let mut result = gen_scaled(ctx, ins, node, (product, dtype), config.alpha)?;
 
             // As in the ONNX reference, ignore `C` when `beta` is 0, even if `C` holds NaN.
             if let Some(bias) = gemm.inputs.get(2)
@@ -420,8 +424,8 @@ fn build_node(
                         result: product_ty.disp(ctx).to_string(),
                     });
                 }
-                let bias = append_scaled(ctx, ins, node, (bias, dtype), config.beta)?;
-                result = append_binary(ctx, ins, node, result, bias, product_ty, AddOp::new)?;
+                let bias = gen_scaled(ctx, ins, node, (bias, dtype), config.beta)?;
+                result = gen_binary(ctx, ins, node, result, bias, product_ty, AddOp::new)?;
             }
             Ok(vec![result])
         }
@@ -491,14 +495,14 @@ fn build_node(
             let reduced_dims = vec![softmax.config.axis];
 
             let max_dims = (reduced_dims.clone(), true);
-            let max = append_reduce(ctx, ins, node, input, max_dims, None, ReduceMaxOp::new)?;
-            let shifted = append_binary(ctx, ins, node, input, max, input_ty, SubOp::new)?;
+            let max = gen_reduce(ctx, ins, node, input, max_dims, None, ReduceMaxOp::new)?;
+            let shifted = gen_binary(ctx, ins, node, input, max, input_ty, SubOp::new)?;
             let exp = ExpOp::new(ctx, shifted);
             let exp_result = exp.get_result(ctx);
             ins.append_op(ctx, &exp);
             let sum_dims = (reduced_dims, true);
-            let sum = append_reduce(ctx, ins, node, exp_result, sum_dims, None, ReduceSumOp::new)?;
-            let result = append_binary(ctx, ins, node, exp_result, sum, declared, DivOp::new)?;
+            let sum = gen_reduce(ctx, ins, node, exp_result, sum_dims, None, ReduceSumOp::new)?;
+            let result = gen_binary(ctx, ins, node, exp_result, sum, declared, DivOp::new)?;
             Ok(vec![result])
         }
 
@@ -533,8 +537,17 @@ fn build_node(
                 refine_result_type(ctx, node, declared, inferred)?,
                 ctx,
             )?;
-            require_static_reshape(ctx, node, result_ty)?;
-            let op = ReshapeOp::new(ctx, input, result_ty);
+            let axis = flatten.config.axis;
+            let result_shape = result_ty.deref(ctx).shape().clone();
+            let input_rank =
+                value_shape(ctx, input.get_type(ctx)).map_or(axis, |shape| shape.len());
+            let dynamic_dims = [0..axis, axis..input_rank]
+                .into_iter()
+                .zip(&result_shape)
+                .filter(|(_, size)| matches!(size, Dimension::Dynamic))
+                .map(|(dims, _)| DimSizeProduct::of_dims(ctx, input, dims).gen_value(ctx, ins))
+                .collect();
+            let op = ReshapeOp::new(ctx, input, dynamic_dims, result_ty);
             let result = op.get_result(ctx);
             ins.append_op(ctx, &op);
             Ok(vec![result])
@@ -542,18 +555,19 @@ fn build_node(
 
         Node::Reshape(reshape) => {
             expect_arity(node, reshape.inputs.len(), 2, reshape.outputs.len(), 1)?;
-            if !matches!(reshape.config.shape, ReshapeInput::Static(_)) {
+            let ReshapeInput::Static(spec) = &reshape.config.shape else {
                 return input_err_noloc!(FromOnnxGraphErr::DynamicReshapeShape(
                     reshape.name.clone()
                 ));
-            }
+            };
             let input = resolve_operand(ctx, ins, scopes, &reshape.inputs[0], &reshape.name)?;
             let result_ty = TypedHandle::<RankedTensorType>::from_handle(
                 arg_type_to_type(ctx, &reshape.outputs[0].ty)?,
                 ctx,
             )?;
-            require_static_reshape(ctx, node, result_ty)?;
-            let op = ReshapeOp::new(ctx, input, result_ty);
+            let dynamic_dims =
+                gen_reshape_dynamic_dim_sizes(ctx, ins, node, input, spec, result_ty)?;
+            let op = ReshapeOp::new(ctx, input, dynamic_dims, result_ty);
             let result = op.get_result(ctx);
             ins.append_op(ctx, &op);
             Ok(vec![result])
@@ -577,14 +591,14 @@ fn build_binary<T: Op>(
     let lhs = resolve_operand(ctx, ins, scopes, &inputs[0], node.name())?;
     let rhs = resolve_operand(ctx, ins, scopes, &inputs[1], node.name())?;
     let declared = arg_type_to_type(ctx, &outputs[0].ty)?;
-    let result = append_binary(ctx, ins, node, lhs, rhs, declared, new_op)?;
+    let result = gen_binary(ctx, ins, node, lhs, rhs, declared, new_op)?;
     Ok(vec![result])
 }
 
-/// Append a broadcasting binary operation on `lhs` and `rhs`, and return its result.
+/// Generate a broadcasting binary operation on `lhs` and `rhs`, and return its result.
 ///
 /// The `declared` result type is refined with the broadcast shape of the operands.
-fn append_binary<T: Op>(
+fn gen_binary<T: Op>(
     ctx: &mut Context,
     ins: &mut OpInserter,
     node: &Node,
@@ -633,7 +647,7 @@ fn build_reduce<T: Op>(
         (false, _) => axes.clone(),
     };
     let declared = arg_type_to_type(ctx, &outputs[0].ty)?;
-    let result = append_reduce(
+    let result = gen_reduce(
         ctx,
         ins,
         node,
@@ -645,12 +659,12 @@ fn build_reduce<T: Op>(
     Ok(vec![result])
 }
 
-/// Append a reduction of `reduced_dims` of the tensor `input`, and return its result.
+/// Generate a reduction of `reduced_dims` of the tensor `input` and return its result.
 ///
 /// The result type is the ONNX result shape, refined with the `declared` type if
 /// there is one. burn declares the rank-0 result of a full reduction without
 /// `keepdims` as a tensor of shape `[1]`, so that result is reshaped to `declared`.
-fn append_reduce<T: Op>(
+fn gen_reduce<T: Op>(
     ctx: &mut Context,
     ins: &mut OpInserter,
     node: &Node,
@@ -690,17 +704,17 @@ fn append_reduce<T: Op>(
     if TypeHandle::from(reduce_ty) != result_ty {
         let result_ty = TypedHandle::<RankedTensorType>::from_handle(result_ty, ctx)?;
         require_static_reshape(ctx, node, result_ty)?;
-        let reshape = ReshapeOp::new(ctx, result, result_ty);
+        let reshape = ReshapeOp::new(ctx, result, vec![], result_ty);
         result = reshape.get_result(ctx);
         ins.append_op(ctx, &reshape);
     }
     Ok(result)
 }
 
-/// Append the matrix product of `lhs` and `rhs`, and return its result.
+/// Generate the matrix product of `lhs` and `rhs`, and return its result.
 ///
 /// The `declared` result type is refined with the product shape of the operands.
-fn append_matmul(
+fn gen_matmul(
     ctx: &mut Context,
     ins: &mut OpInserter,
     node: &Node,
@@ -738,11 +752,84 @@ fn require_static_reshape(
     Ok(())
 }
 
+/// Generate code for the dynamic dimension sizes of `reshape_result_ty`.
+///
+/// The size of a dynamic result dimension `i` is computed from the ONNX shape input entry
+/// `spec[i]`:
+/// - `0`: the size of `reshape_input` dimension `i`
+/// - `-1`: the number of `reshape_input` elements, divided by the sizes of the other
+///   result dimensions
+fn gen_reshape_dynamic_dim_sizes(
+    ctx: &mut Context,
+    ins: &mut OpInserter,
+    reshape_node: &Node,
+    reshape_input: Value,
+    spec: &[i64],
+    reshape_result_ty: TypedHandle<RankedTensorType>,
+) -> Result<Vec<Value>> {
+    let result_shape = reshape_result_ty.deref(ctx).shape().clone();
+    let input_rank = value_shape(ctx, reshape_input.get_type(ctx)).map_or(0, |shape| shape.len());
+    let not_computable = |ctx: &Context| {
+        let result_ty: TypeHandle = reshape_result_ty.into();
+        input_err_noloc!(FromOnnxGraphErr::DynamicReshapeResult {
+            node: reshape_node.name().to_string(),
+            result: result_ty.disp(ctx).to_string(),
+        })
+    };
+    if spec.len() != result_shape.len() {
+        return not_computable(ctx);
+    }
+
+    // The result dimension `dim`'s size is known when it is static or `spec[dim]` is `0`.
+    let known_result_dim_size = |dim: usize| match (&result_shape[dim], spec[dim]) {
+        (Dimension::Static(size), _) => Some(DimSizeProduct::of_static(*size)),
+        (Dimension::Dynamic, 0) if dim < input_rank => {
+            Some(DimSizeProduct::of_dims(ctx, reshape_input, [dim]))
+        }
+        (Dimension::Dynamic, _) => None,
+    };
+
+    let mut sizes = Vec::new();
+    for (dim, size) in result_shape.iter().enumerate() {
+        if !matches!(size, Dimension::Dynamic) {
+            continue;
+        }
+        let size = if spec[dim] == -1 {
+            // `reshape_input` element count / product of the other result dimension sizes.
+            (0..result_shape.len())
+                .filter(|other| *other != dim)
+                .map(known_result_dim_size)
+                .collect::<Option<Vec<_>>>()
+                .map(|others| {
+                    let divisor = others
+                        .into_iter()
+                        .fold(DimSizeProduct::of_static(1), |product, size| product * size);
+                    let dividend = DimSizeProduct::of_dims(ctx, reshape_input, 0..input_rank);
+                    (dividend, Some(divisor))
+                })
+        } else {
+            // The known size, from a `0`.
+            known_result_dim_size(dim).map(|size| (size, None))
+        };
+        let Some(size) = size else {
+            return not_computable(ctx);
+        };
+        sizes.push(size);
+    }
+    Ok(sizes
+        .into_iter()
+        .map(|(dividend, divisor)| match divisor {
+            Some(divisor) => dividend.gen_quotient(divisor, ctx, ins),
+            None => dividend.gen_value(ctx, ins),
+        })
+        .collect())
+}
+
 /// Product of `dims`, or [Dimension::Dynamic] if one of `dims` is dynamic.
 fn dimension_product(dims: &[Dimension]) -> Dimension {
     dims.iter()
         .try_fold(1, |product, dim| match dim {
-            Dimension::Static(extent) => Some(product * extent),
+            Dimension::Static(size) => Some(product * size),
             Dimension::Dynamic => None,
         })
         .map_or(Dimension::Dynamic, Dimension::Static)
@@ -782,11 +869,11 @@ fn resolve_matrix_operand(
     Ok(result)
 }
 
-/// Append `value * scale` and return its result.
+/// Generate `value * scale` and return its result.
 ///
 /// For an integer `dtype`, `scale` must be an integer in the range of `dtype`.
 /// `dtype` provides signedness that was lost in [dtype_to_type] for `value`.
-fn append_scaled(
+fn gen_scaled(
     ctx: &mut Context,
     ins: &mut OpInserter,
     node: &Node,
@@ -823,12 +910,12 @@ fn append_scaled(
     ins.append_op(ctx, &scale_op);
     let scale = scale_op.get_result(ctx);
     let value_ty = value.get_type(ctx);
-    append_binary(ctx, ins, node, value, scale, value_ty, MulOp::new)
+    gen_binary(ctx, ins, node, value, scale, value_ty, MulOp::new)
 }
 
 /// Refine the `declared` tensor type of a node result with its `inferred` shape.
 ///
-/// Each extent is computed as `declared ⊓ inferred`,
+/// Each dimension size is computed as `declared ⊓ inferred`,
 /// where `?` is ⊤ and `n ⊓ m` is ⊥ (an error) for `n ≠ m`.
 ///
 /// If `declared` is not a tensor or has a different rank than `inferred`,

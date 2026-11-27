@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) The plironnx contributors
 
-//! Softmax tests:
-//! - the model in onnx-tests' tests/softmax (burn-onnx repo)
-//! - the model in models/softmax (see models/softmax/softmax_middle_axis.py).
+//! Tests from
+//! - onnx-tests' tests/softmax/mod.rs (burn-onnx repo), and
+//! - models/softmax/softmax_middle_axis.onnx (see models/softmax/softmax_middle_axis.py).
 
 #[allow(dead_code)]
 mod softmax_model {

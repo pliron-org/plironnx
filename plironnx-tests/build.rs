@@ -42,6 +42,9 @@ fn main() {
     let local_models = [
         "mlp/mlp.onnx",
         "mlp/mlp_softmax.onnx",
+        "mlp/mlp_dynamic_batch.onnx",
+        "mlp/mlp_softmax_dynamic_batch.onnx",
+        "reshape/reshape_dynamic.onnx",
         "softmax/softmax_middle_axis.onnx",
     ]
     .map(|model| common::local_models_dir().join(model));
