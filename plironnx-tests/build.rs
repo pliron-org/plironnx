@@ -37,6 +37,7 @@ fn main() {
         "reduce/reduce_max.onnx",
         "reduce/reduce_sum.onnx",
         "softmax/softmax.onnx",
+        "transpose/transpose.onnx",
     ]
     .map(|model| common::onnx_tests_dir().join(model));
     let local_models = [

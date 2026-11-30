@@ -1,0 +1,52 @@
+builtin.module @onnx_module 
+{
+  ^block1v1():
+    llvm.func @model: llvm.func <llvm.void (llvm.struct <{ llvm.ptr (0), llvm.ptr (0), builtin.integer i64, llvm.array [3 x builtin.integer i64], llvm.array [3 x builtin.integer i64] } : Unpacked>, llvm.ptr (0)) variadic = false>
+      [] 
+    {
+      ^entry_block2v1(x_v0: llvm.struct <{ llvm.ptr (0), llvm.ptr (0), builtin.integer i64, llvm.array [3 x builtin.integer i64], llvm.array [3 x builtin.integer i64] } : Unpacked>, v3: llvm.ptr (0)) !0:
+        v5 = llvm.extract_value x_v0[0] : llvm.ptr (0);
+        v6 = llvm.extract_value x_v0[1] : llvm.ptr (0);
+        v7 = llvm.extract_value x_v0[2] : builtin.integer i64;
+        v9 = llvm.extract_value x_v0[3] : llvm.array [3 x builtin.integer i64];
+        v10 = llvm.extract_value v9[0] : builtin.integer i64;
+        v12 = llvm.extract_value v9[1] : builtin.integer i64;
+        v14 = llvm.extract_value v9[2] : builtin.integer i64;
+        v16 = llvm.extract_value x_v0[4] : llvm.array [3 x builtin.integer i64];
+        v17 = llvm.extract_value v16[0] : builtin.integer i64;
+        v19 = llvm.extract_value v16[1] : builtin.integer i64;
+        v21 = llvm.extract_value v16[2] : builtin.integer i64;
+        v23 = llvm.undef : llvm.struct <{ llvm.ptr (0), llvm.ptr (0), builtin.integer i64, llvm.array [3 x builtin.integer i64], llvm.array [3 x builtin.integer i64] } : Unpacked>;
+        v24 = llvm.insert_value v23[0], v5 : llvm.struct <{ llvm.ptr (0), llvm.ptr (0), builtin.integer i64, llvm.array [3 x builtin.integer i64], llvm.array [3 x builtin.integer i64] } : Unpacked>;
+        v25 = llvm.insert_value v24[1], v6 : llvm.struct <{ llvm.ptr (0), llvm.ptr (0), builtin.integer i64, llvm.array [3 x builtin.integer i64], llvm.array [3 x builtin.integer i64] } : Unpacked>;
+        v27 = llvm.insert_value v25[2], v7 : llvm.struct <{ llvm.ptr (0), llvm.ptr (0), builtin.integer i64, llvm.array [3 x builtin.integer i64], llvm.array [3 x builtin.integer i64] } : Unpacked>;
+        v28 = llvm.undef : llvm.array [3 x builtin.integer i64];
+        v30 = llvm.insert_value v28[0], v14 : llvm.array [3 x builtin.integer i64];
+        v32 = llvm.insert_value v30[1], v10 : llvm.array [3 x builtin.integer i64];
+        v34 = llvm.insert_value v32[2], v12 : llvm.array [3 x builtin.integer i64];
+        v35 = llvm.insert_value v27[3], v34 : llvm.struct <{ llvm.ptr (0), llvm.ptr (0), builtin.integer i64, llvm.array [3 x builtin.integer i64], llvm.array [3 x builtin.integer i64] } : Unpacked>;
+        v36 = llvm.undef : llvm.array [3 x builtin.integer i64];
+        v38 = llvm.insert_value v36[0], v21 : llvm.array [3 x builtin.integer i64];
+        v40 = llvm.insert_value v38[1], v17 : llvm.array [3 x builtin.integer i64];
+        v42 = llvm.insert_value v40[2], v19 : llvm.array [3 x builtin.integer i64];
+        transpose1_out1_v43 = llvm.insert_value v35[4], v42 : llvm.struct <{ llvm.ptr (0), llvm.ptr (0), builtin.integer i64, llvm.array [3 x builtin.integer i64], llvm.array [3 x builtin.integer i64] } : Unpacked> !1;
+        llvm.store *v3 <- transpose1_out1_v43 ;
+        llvm.return 
+    };
+    llvm.func @main: llvm.func <llvm.void (llvm.ptr (0), llvm.ptr (0)) variadic = false>
+      [] 
+    {
+      ^entry_block3v1(v44: llvm.ptr (0), v45: llvm.ptr (0)):
+        v46 = llvm.gep <llvm.ptr (0)> (v44)[Constant(0)] : llvm.ptr (0);
+        v47 = llvm.load v46  : llvm.ptr (0);
+        v48 = llvm.load v47  : llvm.struct <{ llvm.ptr (0), llvm.ptr (0), builtin.integer i64, llvm.array [3 x builtin.integer i64], llvm.array [3 x builtin.integer i64] } : Unpacked>;
+        v49 = llvm.gep <llvm.ptr (0)> (v45)[Constant(0)] : llvm.ptr (0);
+        v50 = llvm.load v49  : llvm.ptr (0);
+        v51 = llvm.call @model (v48, v50) : llvm.func <llvm.void (llvm.struct <{ llvm.ptr (0), llvm.ptr (0), builtin.integer i64, llvm.array [3 x builtin.integer i64], llvm.array [3 x builtin.integer i64] } : Unpacked>, llvm.ptr (0)) variadic = false>;
+        llvm.return 
+    }
+}
+
+outlined_attributes:
+!0 = [builtin_given_names = builtin.given_names [x]]
+!1 = [builtin_given_names = builtin.given_names [transpose1_out1]]

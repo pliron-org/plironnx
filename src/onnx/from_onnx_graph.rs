@@ -553,6 +553,23 @@ fn build_node(
             Ok(vec![result])
         }
 
+        Node::Transpose(transpose) => {
+            expect_arity(node, transpose.inputs.len(), 1, transpose.outputs.len(), 1)?;
+            let input = resolve_operand(ctx, ins, scopes, &transpose.inputs[0], &transpose.name)?;
+            // onnx-ir ensures that `perm` is a permutation of the input dimensions.
+            // If `perm` is absent, onnx-ir sets it to reverse the dimensions.
+            let permutation = transpose
+                .config
+                .perm
+                .iter()
+                .map(|&dim| usize::try_from(dim).expect("onnx-ir ensures that `perm` is valid"))
+                .collect();
+            let op = TransposeOp::new(ctx, input, permutation);
+            let result = op.get_result(ctx);
+            ins.append_op(ctx, &op);
+            Ok(vec![result])
+        }
+
         Node::Reshape(reshape) => {
             expect_arity(node, reshape.inputs.len(), 2, reshape.outputs.len(), 1)?;
             let ReshapeInput::Static(spec) = &reshape.config.shape else {
