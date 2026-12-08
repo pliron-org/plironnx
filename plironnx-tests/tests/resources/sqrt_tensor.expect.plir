@@ -1,0 +1,18 @@
+builtin.module @onnx_module 
+{
+  ^block1v1():
+    builtin.func @model: builtin.function <(tensor.ranked <1x1x1x4 : builtin.fp32 >, builtin.fp64 ) -> (tensor.ranked <1x1x1x4 : builtin.fp32 >, builtin.fp64 )> 
+    {
+      ^entry_block2v1(onnx_sqrt_0_v0: tensor.ranked <1x1x1x4 : builtin.fp32 >, onnx_cast_1_v1: builtin.fp64 ) !0:
+        sqrt1_out1_v4 = tensor.sqrt onnx_sqrt_0_v0 : tensor.ranked <1x1x1x4 : builtin.fp32 > !1;
+        v5 = tensor.splat onnx_cast_1_v1 : tensor.ranked < : builtin.fp64 >;
+        v6 = tensor.sqrt v5 : tensor.ranked < : builtin.fp64 >;
+        sqrt2_out1_v7 = tensor.extract v6[] : builtin.fp64  !2;
+        onnx.return sqrt1_out1_v4, sqrt2_out1_v7
+    }
+}
+
+outlined_attributes:
+!0 = [builtin_given_names = builtin.given_names [onnx_sqrt_0, onnx_cast_1]]
+!1 = [builtin_given_names = builtin.given_names [sqrt1_out1]]
+!2 = [builtin_given_names = builtin.given_names [sqrt2_out1]]

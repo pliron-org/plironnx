@@ -59,9 +59,10 @@ use pliron_tensor::{
         ops::{
             AddOp as TensorAddOp, BatchMatMulOp, BroadcastOp as TensorBroadcastOp,
             ConstantOp as TensorConstantOp, DivOp as TensorDivOp, ElementwiseCastOp,
-            ExpOp as TensorExpOp, ExtractOp, MatMulOp as TensorMatMulOp, MaxOp as TensorMaxOp,
-            MulOp as TensorMulOp, ReduceOp as TensorReduceOp, ReshapeOp as TensorReshapeOp,
-            SplatOp, SubOp as TensorSubOp, TransposeOp as TensorTransposeOp,
+            ExpOp as TensorExpOp, ExtractOp, LogOp as TensorLogOp, MatMulOp as TensorMatMulOp,
+            MaxOp as TensorMaxOp, MulOp as TensorMulOp, ReduceOp as TensorReduceOp,
+            ReshapeOp as TensorReshapeOp, SplatOp, SqrtOp as TensorSqrtOp, SubOp as TensorSubOp,
+            TransposeOp as TensorTransposeOp,
         },
         types::RankedTensorType,
     },
@@ -70,9 +71,9 @@ use pliron_tensor::{
 use crate::onnx::{
     dim_sizes::{gen_broadcast_dim_size, gen_broadcast_dynamic_dim_sizes, gen_dim_size},
     ops::{
-        AddOp, BroadcastableBinaryOpInterface, CastOp, ConstantOp, DivOp, ExpOp, MatMulOp, MulOp,
-        ReduceMaxOp, ReduceOpInterface, ReduceSumOp, ReluOp, ReshapeOp, SubOp, TransposeOp,
-        matmul_shapes,
+        AddOp, BroadcastableBinaryOpInterface, CastOp, ConstantOp, DivOp, ExpOp,
+        FloatUnaryOpInterface, LogOp, MatMulOp, MulOp, ReduceMaxOp, ReduceOpInterface, ReduceSumOp,
+        ReluOp, ReshapeOp, SqrtOp, SubOp, TransposeOp, matmul_shapes,
     },
 };
 
@@ -490,23 +491,6 @@ impl ToTensorDialect for ReluOp {
 }
 
 /// Lowers `onnx.exp` to `tensor.exp`.
-///
-/// A scalar operand goes through a rank-0 tensor.
-///
-/// ```text
-/// %r = onnx.exp %t : tensor<2x3xf32>
-/// %s = onnx.exp %x : f32
-/// ```
-///
-/// becomes:
-///
-/// ```text
-/// %r = tensor.exp %t : tensor<2x3xf32>
-///
-/// %x_t = tensor.splat %x : tensor<f32>
-/// %r_t = tensor.exp %x_t : tensor<f32>
-/// %s = tensor.extract %r_t[] : f32
-/// ```
 #[op_interface_impl]
 impl ToTensorDialect for ExpOp {
     fn rewrite(
@@ -515,24 +499,33 @@ impl ToTensorDialect for ExpOp {
         rewriter: &mut DialectConversionRewriter,
         _operands_info: &OperandsInfo,
     ) -> Result<()> {
-        let input = self.get_operand(ctx);
-        let input_type = input.get_type(ctx);
-        let result = if ranked_tensor_type(ctx, input).is_some() {
-            let exp = TensorExpOp::new(ctx, input);
-            rewriter.append_op(ctx, &exp);
-            exp.get_result(ctx)
-        } else {
-            let tensor_type = RankedTensorType::get(ctx, input_type, vec![]);
-            let splat = SplatOp::new(ctx, input, vec![], tensor_type);
-            rewriter.append_op(ctx, &splat);
-            let exp = TensorExpOp::new(ctx, splat.get_result(ctx));
-            rewriter.append_op(ctx, &exp);
-            let extract = ExtractOp::new(ctx, input_type, exp.get_result(ctx), vec![]);
-            rewriter.append_op(ctx, &extract);
-            extract.get_result(ctx)
-        };
-        rewriter.replace_operation_with_values(ctx, self.get_operation(), vec![result]);
-        Ok(())
+        lower_float_unary::<TensorExpOp>(ctx, rewriter, self)
+    }
+}
+
+/// Lowers `onnx.log` to `tensor.log`.
+#[op_interface_impl]
+impl ToTensorDialect for LogOp {
+    fn rewrite(
+        &self,
+        ctx: &mut Context,
+        rewriter: &mut DialectConversionRewriter,
+        _operands_info: &OperandsInfo,
+    ) -> Result<()> {
+        lower_float_unary::<TensorLogOp>(ctx, rewriter, self)
+    }
+}
+
+/// Lowers `onnx.sqrt` to `tensor.sqrt`.
+#[op_interface_impl]
+impl ToTensorDialect for SqrtOp {
+    fn rewrite(
+        &self,
+        ctx: &mut Context,
+        rewriter: &mut DialectConversionRewriter,
+        _operands_info: &OperandsInfo,
+    ) -> Result<()> {
+        lower_float_unary::<TensorSqrtOp>(ctx, rewriter, self)
     }
 }
 
@@ -781,6 +774,7 @@ impl DialectConversion for OnnxToTensor {
 /// Lower an ONNX binary operation whose tensor, floating-point scalar, and
 /// integer scalar variants differ only in the operation they construct.
 ///
+/// Variants:
 /// - Two tensors: broadcast both to the result shape.
 /// - A tensor and a scalar: broadcast the tensor and splat the scalar.
 /// - Two scalars: use `float_op` or `integer_op`.
@@ -875,6 +869,49 @@ fn lower_binary_op<TensorOp: Op, FloatOp: Op, IntegerOp: Op>(
         }
     };
     rewriter.replace_operation_with_values(ctx, source.get_operation(), vec![result]);
+    Ok(())
+}
+
+/// Lower elementwise unary float `op` to tensor op `T`.
+///
+/// A scalar operand goes through a rank-0 tensor.
+///
+/// ```text
+/// %r = onnx.exp %t : tensor<2x3xf32>
+/// %s = onnx.exp %x : f32
+/// ```
+///
+/// becomes:
+///
+/// ```text
+/// %r = tensor.exp %t : tensor<2x3xf32>
+///
+/// %x_t = tensor.splat %x : tensor<f32>
+/// %r_t = tensor.exp %x_t : tensor<f32>
+/// %s = tensor.extract %r_t[] : f32
+/// ```
+fn lower_float_unary<T: ElementWiseUnaryTensorOpInterface>(
+    ctx: &mut Context,
+    rewriter: &mut DialectConversionRewriter,
+    op: &dyn FloatUnaryOpInterface,
+) -> Result<()> {
+    let input = op.get_operand(ctx);
+    let input_type = input.get_type(ctx);
+    let result = if ranked_tensor_type(ctx, input).is_some() {
+        let tensor_op = T::new(ctx, input);
+        rewriter.append_op(ctx, &tensor_op);
+        tensor_op.get_result(ctx)
+    } else {
+        let tensor_type = RankedTensorType::get(ctx, input_type, vec![]);
+        let splat = SplatOp::new(ctx, input, vec![], tensor_type);
+        rewriter.append_op(ctx, &splat);
+        let tensor_op = T::new(ctx, splat.get_result(ctx));
+        rewriter.append_op(ctx, &tensor_op);
+        let extract = ExtractOp::new(ctx, input_type, tensor_op.get_result(ctx), vec![]);
+        rewriter.append_op(ctx, &extract);
+        extract.get_result(ctx)
+    };
+    rewriter.replace_operation_with_values(ctx, op.get_operation(), vec![result]);
     Ok(())
 }
 

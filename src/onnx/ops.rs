@@ -12,6 +12,7 @@ use pliron::{
         op_interfaces::{
             AtLeastNOpdsInterface, IsTerminatorInterface, NOpdsInterface, NResultsInterface,
             OneOpdInterface, OneResultInterface, OperandNOfType, ResultNImplsTy, ResultNOfType,
+            SameOperandsAndResultType, SameOperandsType, SameResultsType,
         },
         type_interfaces::FloatTypeInterface,
     },
@@ -240,7 +241,7 @@ impl DivOp {
 #[pliron_op(
     name = "onnx.relu",
     format = "$0 ` : ` type($0)",
-    interfaces = [OneOpdInterface, NOpdsInterface<1>, OneResultInterface],
+    interfaces = [OneOpdInterface, OneResultInterface],
 )]
 pub struct ReluOp;
 
@@ -286,6 +287,47 @@ impl Verify for ReluOp {
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+pub enum FloatUnaryOpVerifyErr {
+    #[error("{ty} is not a valid operand type for {op}")]
+    UnsupportedType { op: String, ty: String },
+}
+
+/// Elementwise unary operations on a float tensor or scalar.
+#[op_interface]
+pub trait FloatUnaryOpInterface:
+    OneOpdInterface + OneResultInterface + SameOperandsAndResultType
+{
+    /// Create a new op. The result type is set to `input`'s type.
+    fn new(ctx: &mut Context, input: Value) -> Self
+    where
+        Self: Sized,
+    {
+        let result_type = input.get_type(ctx);
+        Operation::new_op::<Self>(ctx, vec![result_type], vec![input], vec![], 0)
+    }
+
+    fn verify(op: &dyn Op, ctx: &Context) -> Result<()>
+    where
+        Self: Sized,
+    {
+        let loc = op.loc(ctx);
+        let operand_type = op.get_operation().deref(ctx).get_operand(0).get_type(ctx);
+        let is_float = value_element_type(ctx, operand_type)
+            .is_some_and(|ty| type_impls::<dyn FloatTypeInterface>(&*ty.deref(ctx)));
+        if !is_float {
+            return verify_err!(
+                loc,
+                FloatUnaryOpVerifyErr::UnsupportedType {
+                    op: op.get_opid().to_string(),
+                    ty: operand_type.disp(ctx).to_string(),
+                }
+            );
+        }
+        Ok(())
+    }
+}
+
 /// Elementwise base-e exponential, as defined by ONNX `Exp`.
 ///
 /// ### Operand(s):
@@ -302,51 +344,73 @@ impl Verify for ReluOp {
 #[pliron_op(
     name = "onnx.exp",
     format = "$0 ` : ` type($0)",
-    interfaces = [OneOpdInterface, NOpdsInterface<1>, OneResultInterface],
+    interfaces = [
+        OneOpdInterface,
+        OneResultInterface,
+        SameOperandsType,
+        SameResultsType,
+        SameOperandsAndResultType,
+        FloatUnaryOpInterface,
+    ],
+    verifier = "succ",
 )]
 pub struct ExpOp;
 
-#[derive(Debug, thiserror::Error)]
-pub enum ExpOpVerifyErr {
-    #[error("The operand of onnx.exp has the type {operand}, but the result has the type {result}")]
-    TypeMismatch { operand: String, result: String },
-    #[error("{0} is not a valid operand type for onnx.exp")]
-    UnsupportedType(String),
-}
+/// Elementwise natural logarithm, as defined by ONNX `Log`.
+///
+/// ### Operand(s):
+///
+/// | operand | description |
+/// |-----|-------|
+/// | `input` | The tensor or scalar, of a float type. |
+///
+/// ### Result(s):
+///
+/// | result | description |
+/// |-----|-------|
+/// | `result` | The logarithm, with the type of `input`. |
+#[pliron_op(
+    name = "onnx.log",
+    format = "$0 ` : ` type($0)",
+    interfaces = [
+        OneOpdInterface,
+        OneResultInterface,
+        SameOperandsType,
+        SameResultsType,
+        SameOperandsAndResultType,
+        FloatUnaryOpInterface,
+    ],
+    verifier = "succ",
+)]
+pub struct LogOp;
 
-impl ExpOp {
-    /// Create a new ExpOp. The result type is set to `input`'s type.
-    pub fn new(ctx: &mut Context, input: Value) -> Self {
-        let result_type = input.get_type(ctx);
-        Operation::new_op::<Self>(ctx, vec![result_type], vec![input], vec![], 0)
-    }
-}
-
-impl Verify for ExpOp {
-    fn verify(&self, ctx: &Context) -> Result<()> {
-        let loc = self.loc(ctx);
-        let operand_type = self.get_operand(ctx).get_type(ctx);
-        let result_type = self.result_type(ctx);
-        if operand_type != result_type {
-            return verify_err!(
-                loc,
-                ExpOpVerifyErr::TypeMismatch {
-                    operand: operand_type.disp(ctx).to_string(),
-                    result: result_type.disp(ctx).to_string(),
-                }
-            );
-        }
-        let is_float = value_element_type(ctx, operand_type)
-            .is_some_and(|ty| type_impls::<dyn FloatTypeInterface>(&*ty.deref(ctx)));
-        if !is_float {
-            return verify_err!(
-                loc,
-                ExpOpVerifyErr::UnsupportedType(operand_type.disp(ctx).to_string())
-            );
-        }
-        Ok(())
-    }
-}
+/// Elementwise square root, as defined by ONNX `Sqrt`.
+///
+/// ### Operand(s):
+///
+/// | operand | description |
+/// |-----|-------|
+/// | `input` | The tensor or scalar, of a float type. |
+///
+/// ### Result(s):
+///
+/// | result | description |
+/// |-----|-------|
+/// | `result` | The square root, with the type of `input`. |
+#[pliron_op(
+    name = "onnx.sqrt",
+    format = "$0 ` : ` type($0)",
+    interfaces = [
+        OneOpdInterface,
+        OneResultInterface,
+        SameOperandsType,
+        SameResultsType,
+        SameOperandsAndResultType,
+        FloatUnaryOpInterface,
+    ],
+    verifier = "succ",
+)]
+pub struct SqrtOp;
 
 dict_key!(
     /// Attribute key for the [ReductionDimsAttr] of a [ReduceOpInterface] op.

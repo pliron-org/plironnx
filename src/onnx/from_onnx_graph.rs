@@ -39,8 +39,9 @@ use crate::onnx::{
     attributes::{constant_value_attr, constant_value_attr_from_bytes},
     dim_sizes::DimSizeProduct,
     ops::{
-        AddOp, CastOp, ConstantOp, DivOp, ExpOp, MatMulOp, MulOp, ReduceMaxOp, ReduceSumOp, ReluOp,
-        ReshapeOp, ReturnOp, SubOp, TransposeOp, matmul_shapes, onnx_reduced_shape,
+        AddOp, CastOp, ConstantOp, DivOp, ExpOp, FloatUnaryOpInterface, LogOp, MatMulOp, MulOp,
+        ReduceMaxOp, ReduceSumOp, ReluOp, ReshapeOp, ReturnOp, SqrtOp, SubOp, TransposeOp,
+        matmul_shapes, onnx_reduced_shape,
     },
     types::{
         arg_dtype, arg_type_to_type, dtype_to_type, is_arg_element_signed, is_arg_element_unsigned,
@@ -443,13 +444,10 @@ fn build_node(
             Ok(vec![result])
         }
 
-        Node::Exp(exp) => {
-            expect_arity(node, exp.inputs.len(), 1, exp.outputs.len(), 1)?;
-            let input = resolve_operand(ctx, ins, scopes, &exp.inputs[0], &exp.name)?;
-            let op = ExpOp::new(ctx, input);
-            let result = op.get_result(ctx);
-            ins.append_op(ctx, &op);
-            Ok(vec![result])
+        Node::Exp(exp) => build_unary::<ExpOp>(ctx, ins, scopes, node, &exp.inputs, &exp.outputs),
+        Node::Log(log) => build_unary::<LogOp>(ctx, ins, scopes, node, &log.inputs, &log.outputs),
+        Node::Sqrt(sqrt) => {
+            build_unary::<SqrtOp>(ctx, ins, scopes, node, &sqrt.inputs, &sqrt.outputs)
         }
 
         Node::ReduceMax(reduce) => {
@@ -592,6 +590,22 @@ fn build_node(
 
         other => input_err_noloc!(FromOnnxGraphErr::UnsupportedNode(node_kind(other))),
     }
+}
+
+/// Build an elementwise unary float operation with one result.
+fn build_unary<T: FloatUnaryOpInterface>(
+    ctx: &mut Context,
+    ins: &mut OpInserter,
+    scopes: &mut ValueScopes,
+    node: &Node,
+    inputs: &[Argument],
+    outputs: &[Argument],
+) -> Result<Vec<Value>> {
+    expect_arity(node, inputs.len(), 1, outputs.len(), 1)?;
+    let input = resolve_operand(ctx, ins, scopes, &inputs[0], node.name())?;
+    let op = T::new(ctx, input);
+    ins.append_op(ctx, &op);
+    Ok(vec![op.get_result(ctx)])
 }
 
 /// Build a broadcasting binary operation with one result.

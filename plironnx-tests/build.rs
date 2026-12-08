@@ -34,6 +34,8 @@ fn main() {
         "flatten/flatten_2d.onnx",
         "flatten/flatten_rank1.onnx",
         "exp/exp.onnx",
+        "log/log.onnx",
+        "sqrt/sqrt.onnx",
         "reduce/reduce_max.onnx",
         "reduce/reduce_sum.onnx",
         "softmax/softmax.onnx",
