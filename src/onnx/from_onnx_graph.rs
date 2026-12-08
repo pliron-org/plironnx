@@ -489,18 +489,30 @@ fn build_node(
             expect_arity(node, softmax.inputs.len(), 1, softmax.outputs.len(), 1)?;
             let input = resolve_operand(ctx, ins, scopes, &softmax.inputs[0], &softmax.name)?;
             let declared = arg_type_to_type(ctx, &softmax.outputs[0].ty)?;
-            let input_ty = input.get_type(ctx);
-            let reduced_dims = vec![softmax.config.axis];
+            let parts = gen_softmax_parts(ctx, ins, node, input, softmax.config.axis)?;
+            let result = gen_binary(ctx, ins, node, parts.exp, parts.sum, declared, DivOp::new)?;
+            Ok(vec![result])
+        }
 
-            let max_dims = (reduced_dims.clone(), true);
-            let max = gen_reduce(ctx, ins, node, input, max_dims, None, ReduceMaxOp::new)?;
-            let shifted = gen_binary(ctx, ins, node, input, max, input_ty, SubOp::new)?;
-            let exp = ExpOp::new(ctx, shifted);
-            let exp_result = exp.get_result(ctx);
-            ins.append_op(ctx, &exp);
-            let sum_dims = (reduced_dims, true);
-            let sum = gen_reduce(ctx, ins, node, exp_result, sum_dims, None, ReduceSumOp::new)?;
-            let result = gen_binary(ctx, ins, node, exp_result, sum, declared, DivOp::new)?;
+        // `log_softmax(x) = (x - m) - log(sum(exp(x - m)))` along `axis`, where
+        // - `m` is the maximum of `x` along `axis`
+        // - `x - m <= 0` -> `exp(x - m) <= 1`, ensuring that `exp` does not overflow
+        Node::LogSoftmax(log_softmax) => {
+            expect_arity(
+                node,
+                log_softmax.inputs.len(),
+                1,
+                log_softmax.outputs.len(),
+                1,
+            )?;
+            let input =
+                resolve_operand(ctx, ins, scopes, &log_softmax.inputs[0], &log_softmax.name)?;
+            let declared = arg_type_to_type(ctx, &log_softmax.outputs[0].ty)?;
+            let parts = gen_softmax_parts(ctx, ins, node, input, log_softmax.config.axis)?;
+            let log = LogOp::new(ctx, parts.sum);
+            ins.append_op(ctx, &log);
+            let log_sum = log.get_result(ctx);
+            let result = gen_binary(ctx, ins, node, parts.shifted, log_sum, declared, SubOp::new)?;
             Ok(vec![result])
         }
 
@@ -688,6 +700,51 @@ fn build_reduce<T: Op>(
         new_op,
     )?;
     Ok(vec![result])
+}
+
+/// Values shared by softmax variants.
+struct SoftmaxParts {
+    /// `x - m`, where `m` is the maximum of `x` along `axis`.
+    /// `x - m <= 0` -> `exp(x - m) <= 1`, ensuring that `exp` does not overflow.
+    shifted: Value,
+    /// `exp(x - m)`.
+    exp: Value,
+    /// `sum(exp(x - m))` along `axis`, keeping the reduced dimension.
+    sum: Value,
+}
+
+/// Build [SoftmaxParts] of `input` along `axis`.
+fn gen_softmax_parts(
+    ctx: &mut Context,
+    ins: &mut OpInserter,
+    node: &Node,
+    input: Value,
+    axis: usize,
+) -> Result<SoftmaxParts> {
+    let input_ty = input.get_type(ctx);
+    let max = gen_reduce(
+        ctx,
+        ins,
+        node,
+        input,
+        (vec![axis], true),
+        None,
+        ReduceMaxOp::new,
+    )?;
+    let shifted = gen_binary(ctx, ins, node, input, max, input_ty, SubOp::new)?;
+    let exp = ExpOp::new(ctx, shifted);
+    ins.append_op(ctx, &exp);
+    let exp = exp.get_result(ctx);
+    let sum = gen_reduce(
+        ctx,
+        ins,
+        node,
+        exp,
+        (vec![axis], true),
+        None,
+        ReduceSumOp::new,
+    )?;
+    Ok(SoftmaxParts { shifted, exp, sum })
 }
 
 /// Generate a reduction of `reduced_dims` of the tensor `input` and return its result.
