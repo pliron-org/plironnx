@@ -1,0 +1,40 @@
+builtin.module @onnx_module 
+{
+  ^block1v1():
+    builtin.func @model: builtin.function <(tensor.ranked <1x20x1 : builtin.fp32 >) -> (tensor.ranked <1x5x2x2 : builtin.fp32 >)> 
+    {
+      ^entry_block2v1(input_1_v0: tensor.ranked <1x20x1 : builtin.fp32 >) !0:
+        v1 = onnx.constant <memref.dense_elements <tensor.ranked <20 : builtin.fp32 > = splat 1>> : tensor.ranked <20 : builtin.fp32 >;
+        v2 = onnx.constant <memref.dense_elements <tensor.ranked <20 : builtin.fp32 > = splat 0>> : tensor.ranked <20 : builtin.fp32 >;
+        v3 = onnx.constant <builtin.single 9.99999974E-6> : builtin.fp32 ;
+        v4 = onnx.add v1, v3 : tensor.ranked <20 : builtin.fp32 >;
+        v5 = onnx.sqrt v4 : tensor.ranked <20 : builtin.fp32 >;
+        v6 = onnx.div v1, v5 : tensor.ranked <20 : builtin.fp32 >;
+        v7 = onnx.mul v2, v6 : tensor.ranked <20 : builtin.fp32 >;
+        v8 = onnx.sub v2, v7 : tensor.ranked <20 : builtin.fp32 >;
+        v9 = onnx.reshape v6 to tensor.ranked <20x1 : builtin.fp32 >;
+        v10 = onnx.reshape v8 to tensor.ranked <20x1 : builtin.fp32 >;
+        v11 = onnx.mul input_1_v0, v9 : tensor.ranked <1x20x1 : builtin.fp32 >;
+        batchnormalization1_out1_v12 = onnx.add v11, v10 : tensor.ranked <1x20x1 : builtin.fp32 > !1;
+        reshape1_out1_v13 = onnx.reshape batchnormalization1_out1_v12 to tensor.ranked <1x5x2x2 : builtin.fp32 > !2;
+        v14 = onnx.constant <memref.dense_elements <tensor.ranked <5 : builtin.fp32 > = splat 1>> : tensor.ranked <5 : builtin.fp32 >;
+        v15 = onnx.constant <memref.dense_elements <tensor.ranked <5 : builtin.fp32 > = splat 0>> : tensor.ranked <5 : builtin.fp32 >;
+        v16 = onnx.constant <builtin.single 9.99999974E-6> : builtin.fp32 ;
+        v17 = onnx.add v14, v16 : tensor.ranked <5 : builtin.fp32 >;
+        v18 = onnx.sqrt v17 : tensor.ranked <5 : builtin.fp32 >;
+        v19 = onnx.div v14, v18 : tensor.ranked <5 : builtin.fp32 >;
+        v20 = onnx.mul v15, v19 : tensor.ranked <5 : builtin.fp32 >;
+        v21 = onnx.sub v15, v20 : tensor.ranked <5 : builtin.fp32 >;
+        v22 = onnx.reshape v19 to tensor.ranked <5x1x1 : builtin.fp32 >;
+        v23 = onnx.reshape v21 to tensor.ranked <5x1x1 : builtin.fp32 >;
+        v24 = onnx.mul reshape1_out1_v13, v22 : tensor.ranked <1x5x2x2 : builtin.fp32 >;
+        batchnormalization2_out1_v25 = onnx.add v24, v23 : tensor.ranked <1x5x2x2 : builtin.fp32 > !3;
+        onnx.return batchnormalization2_out1_v25
+    }
+}
+
+outlined_attributes:
+!0 = [builtin_given_names = builtin.given_names [input_1]]
+!1 = [builtin_given_names = builtin.given_names [batchnormalization1_out1]]
+!2 = [builtin_given_names = builtin.given_names [reshape1_out1]]
+!3 = [builtin_given_names = builtin.given_names [batchnormalization2_out1]]

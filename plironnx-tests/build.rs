@@ -39,6 +39,9 @@ fn main() {
         "reduce/reduce_max.onnx",
         "reduce/reduce_sum.onnx",
         "softmax/softmax.onnx",
+        "batch_norm/batch_norm.onnx",
+        "batch_norm/batch_norm_partial_constant.onnx",
+        "batch_norm/batch_norm_runtime.onnx",
         "log_softmax/log_softmax.onnx",
         "transpose/transpose.onnx",
     ]

@@ -8,6 +8,7 @@ use std::path::Path;
 use onnx_ir::{
     ArgType, Argument, DType, DataId, Node, OnnxGraph, OnnxGraphBuilder, TensorData, ValueSource,
     node::{
+        batch_norm::BatchNormConfig,
         reduce::{ReduceAxes, ReduceConfig},
         reshape::ReshapeInput,
     },
@@ -113,6 +114,15 @@ pub enum FromOnnxGraphErr {
         node: String,
         bias: String,
         result: String,
+    },
+    #[error(
+        "The node `{node}` normalizes an input of type {input} with a parameter of type {param}, \
+         but needs an input of rank at least 2 and a parameter of rank 1"
+    )]
+    ChannelParamShape {
+        node: String,
+        input: String,
+        param: String,
     },
     #[error(
         "The node `{node}` declares a result dimension size {declared}, but its operands give {inferred}"
@@ -513,6 +523,42 @@ fn build_node(
             ins.append_op(ctx, &log);
             let log_sum = log.get_result(ctx);
             let result = gen_binary(ctx, ins, node, parts.shifted, log_sum, declared, SubOp::new)?;
+            Ok(vec![result])
+        }
+
+        // Batch normalization for inference,
+        // `y = x * factor + shift` along the channel dimension 1, where
+        // - `factor = scale / sqrt(var + epsilon)`
+        // - `shift = bias - mean * factor`
+        Node::BatchNormalization(batch_norm) => {
+            let (inputs, outputs) = (&batch_norm.inputs, &batch_norm.outputs);
+            expect_arity(node, inputs.len(), 5, outputs.len(), 1)?;
+            let epsilon = match &batch_norm.config {
+                BatchNormConfig::Static(config) => config.epsilon,
+                BatchNormConfig::Runtime(config) => config.epsilon,
+            };
+            let [input, scale, bias, mean, var] = [0, 1, 2, 3, 4]
+                .map(|i| resolve_operand(ctx, ins, scopes, &inputs[i], &batch_norm.name));
+            let (input, scale, bias, mean, var) = (input?, scale?, bias?, mean?, var?);
+            let declared = arg_type_to_type(ctx, &outputs[0].ty)?;
+            let dtype = arg_dtype(&inputs[1].ty)
+                .expect("a BatchNormalization scale must be a tensor with an element type");
+
+            let param_ty = scale.get_type(ctx);
+            let epsilon = gen_scalar_constant(ctx, ins, epsilon, dtype)?;
+            let var_epsilon = gen_binary(ctx, ins, node, var, epsilon, param_ty, AddOp::new)?;
+            let std_dev = SqrtOp::new(ctx, var_epsilon);
+            ins.append_op(ctx, &std_dev);
+            let std_dev = std_dev.get_result(ctx);
+            let factor = gen_binary(ctx, ins, node, scale, std_dev, param_ty, DivOp::new)?;
+            let mean_factor = gen_binary(ctx, ins, node, mean, factor, param_ty, MulOp::new)?;
+            let shift = gen_binary(ctx, ins, node, bias, mean_factor, param_ty, SubOp::new)?;
+
+            let factor = gen_channel_param(ctx, ins, node, factor, input)?;
+            let shift = gen_channel_param(ctx, ins, node, shift, input)?;
+            let input_ty = input.get_type(ctx);
+            let scaled = gen_binary(ctx, ins, node, input, factor, input_ty, MulOp::new)?;
+            let result = gen_binary(ctx, ins, node, scaled, shift, declared, AddOp::new)?;
             Ok(vec![result])
         }
 
@@ -992,13 +1038,61 @@ fn gen_scaled(
             });
         }
     }
-    let data = TensorData::new(vec![scale], Vec::<usize>::new()).convert_dtype(dtype);
-    let element_type = dtype_to_type(ctx, dtype)?;
-    let scale_op = ConstantOp::new(ctx, constant_value_attr(ctx, &data, element_type)?);
-    ins.append_op(ctx, &scale_op);
-    let scale = scale_op.get_result(ctx);
+    let scale = gen_scalar_constant(ctx, ins, scale.into(), dtype)?;
     let value_ty = value.get_type(ctx);
     gen_binary(ctx, ins, node, value, scale, value_ty, MulOp::new)
+}
+
+/// Generate a scalar constant of `dtype` with `value`.
+fn gen_scalar_constant(
+    ctx: &mut Context,
+    ins: &mut OpInserter,
+    value: f64,
+    dtype: DType,
+) -> Result<Value> {
+    let data = TensorData::new(vec![value], Vec::<usize>::new()).convert_dtype(dtype);
+    let element_type = dtype_to_type(ctx, dtype)?;
+    let op = ConstantOp::new(ctx, constant_value_attr(ctx, &data, element_type)?);
+    ins.append_op(ctx, &op);
+    Ok(op.get_result(ctx))
+}
+
+/// Reshape the per-channel vector `param` of shape `[C]` to `[C, 1, ...]`,
+/// with one dimension for each dimension of `input`, except its batch dimension 0.
+fn gen_channel_param(
+    ctx: &mut Context,
+    ins: &mut OpInserter,
+    node: &Node,
+    param: Value,
+    input: Value,
+) -> Result<Value> {
+    let input_shape = value_shape(ctx, input.get_type(ctx)).unwrap_or_default();
+    let param_shape = value_shape(ctx, param.get_type(ctx)).unwrap_or_default();
+    if input_shape.len() < 2 || param_shape.len() != 1 {
+        return input_err_noloc!(FromOnnxGraphErr::ChannelParamShape {
+            node: node.name().to_string(),
+            input: input.get_type(ctx).disp(ctx).to_string(),
+            param: param.get_type(ctx).disp(ctx).to_string(),
+        });
+    }
+    if input_shape.len() == 2 {
+        // `[N, C]` broadcasts `[C]` along dimension 1.
+        return Ok(param);
+    }
+    let element_type = TypedHandle::<RankedTensorType>::from_handle(param.get_type(ctx), ctx)?
+        .deref(ctx)
+        .element_type();
+    let mut shape = param_shape.clone();
+    shape.resize(input_shape.len() - 1, Dimension::Static(1));
+    let result_ty = RankedTensorType::get(ctx, element_type, shape);
+    let dynamic_dims = if matches!(param_shape[0], Dimension::Dynamic) {
+        vec![DimSizeProduct::of_dims(ctx, param, 0..1).gen_value(ctx, ins)]
+    } else {
+        vec![]
+    };
+    let op = ReshapeOp::new(ctx, param, dynamic_dims, result_ty);
+    ins.append_op(ctx, &op);
+    Ok(op.get_result(ctx))
 }
 
 /// Refine the `declared` tensor type of a node result with its `inferred` shape.

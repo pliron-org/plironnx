@@ -19,12 +19,15 @@ use pliron::{
     derive::{op_interface, op_interface_impl},
     input_error, input_error_noloc,
     irbuild::{
-        dialect_conversion::{DialectConversion, DialectConversionRewriter, OperandsInfo},
+        dialect_conversion::{
+            DialectConversion, DialectConversionRewriter, OperandsInfo, apply_dialect_conversion,
+        },
         inserter::Inserter,
         rewriter::Rewriter,
     },
     op::{Op, op_cast, op_impls},
     operation::Operation,
+    opts::{canonicalize::canonicalize, constants::sccp::sccp, dce::dce},
     printable::Printable,
     result::Result,
     r#type::{TypeHandle, Typed, TypedHandle, type_cast, type_impls},
@@ -99,6 +102,16 @@ enum ScalarCastKind {
 
 /// The conversion from the `onnx` dialect to the `tensor` dialect.
 pub struct OnnxToTensor;
+
+/// Convert `onnx` dialect ops in `root` to the `tensor` dialect.
+/// Also run canonicalization and optimizations.
+pub fn lower_to_tensor(ctx: &mut Context, root: Ptr<Operation>) -> Result<()> {
+    apply_dialect_conversion(ctx, &mut OnnxToTensor, root)?;
+    canonicalize(root, ctx)?;
+    sccp(root, ctx)?;
+    dce(root, ctx)?;
+    Ok(())
+}
 
 /// An ONNX operation that can lower itself to tensor and LLVM operations.
 #[op_interface]

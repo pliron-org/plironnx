@@ -4,9 +4,8 @@ builtin.module @onnx_module
     builtin.func @model: builtin.function <(tensor.ranked <2x3 : builtin.fp32 >) -> (tensor.ranked <2x3 : builtin.fp32 >)> 
     {
       ^entry_block2v1(x_v0: tensor.ranked <2x3 : builtin.fp32 >) !0:
-        v2 = builtin.constant <builtin.single 0> : builtin.fp32 ;
-        v3 = tensor.splat v2 : tensor.ranked <2x3 : builtin.fp32 >;
-        relu1_out1_v4 = tensor.max x_v0, v3 : tensor.ranked <2x3 : builtin.fp32 > !1;
+        v5 = tensor.constant <tensor.ranked <2x3 : builtin.fp32 > = splat 0> : tensor.ranked <2x3 : builtin.fp32 >;
+        relu1_out1_v4 = tensor.max x_v0, v5 : tensor.ranked <2x3 : builtin.fp32 > !1;
         onnx.return relu1_out1_v4
     }
 }

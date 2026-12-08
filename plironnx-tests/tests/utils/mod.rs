@@ -22,7 +22,7 @@ use pliron_tensor::{
     tensor::{bufferize::bufferize, memory_management::MallocFreeTMM},
 };
 use plironnx::onnx::{
-    conversions::OnnxToTensor,
+    conversions::lower_to_tensor,
     entrypoint_abi::{add_packed_wrapper, lower_model_outputs},
     from_onnx_graph::{build_module, parse_onnx_file},
 };
@@ -45,7 +45,7 @@ pub fn assert_ir_snapshots(input: impl AsRef<Path>, expect_files: [&str; 3]) {
         .assert_eq(&module.get_operation().disp(ctx).to_string());
 
     let root = module.get_operation();
-    apply_dialect_conversion(ctx, &mut OnnxToTensor, root).expect_ok(ctx);
+    lower_to_tensor(ctx, root).expect_ok(ctx);
     expect_file![resources.join(expect_files[1])]
         .assert_eq(&module.get_operation().disp(ctx).to_string());
 

@@ -7,14 +7,13 @@ use clap::Parser;
 
 use pliron::{
     context::Context,
-    irbuild::dialect_conversion::apply_dialect_conversion,
     op::{Op, verify_op},
     printable::Printable,
     result::Result,
 };
 
 use plironnx::onnx::{
-    conversions::OnnxToTensor,
+    conversions::lower_to_tensor,
     from_onnx_graph::{build_module, parse_onnx_file},
 };
 
@@ -56,7 +55,7 @@ fn run(ctx: &mut Context, cli: Cli) -> Result<()> {
     verify_op(&module, ctx)?;
 
     if cli.to_tensor {
-        apply_dialect_conversion(ctx, &mut OnnxToTensor, module.get_operation())?;
+        lower_to_tensor(ctx, module.get_operation())?;
         verify_op(&module, ctx)?;
     }
 

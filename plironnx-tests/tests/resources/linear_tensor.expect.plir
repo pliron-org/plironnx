@@ -5,21 +5,18 @@ builtin.module @onnx_module
     {
       ^entry_block2v1(x1_v0: tensor.ranked <4x3 : builtin.fp32 >, x2_v1: tensor.ranked <2x5 : builtin.fp32 >, x3_v2: tensor.ranked <3x2x7 : builtin.fp32 >) !0:
         v13 = tensor.constant !outlined : tensor.ranked <3x4 : builtin.fp32 > !1;
-        v14 = builtin.constant <builtin.single 0> : builtin.fp32 ;
-        v15 = tensor.splat v14 : tensor.ranked <4x4 : builtin.fp32 >;
-        v16 = tensor.matmul x1_v0, v13, v15 : tensor.ranked <4x4 : builtin.fp32 >;
+        v32 = tensor.constant <tensor.ranked <4x4 : builtin.fp32 > = splat 0> : tensor.ranked <4x4 : builtin.fp32 >;
+        v16 = tensor.matmul x1_v0, v13, v32 : tensor.ranked <4x4 : builtin.fp32 >;
         v17 = tensor.constant <tensor.ranked <4 : builtin.fp32 > = [-0.551570714, -0.382368743, -0.237997115, 0.0213871151]> : tensor.ranked <4 : builtin.fp32 >;
         v18 = tensor.broadcast v17 : tensor.ranked <4x4 : builtin.fp32 >;
         linear1_out1_v19 = tensor.add v16, v18 : tensor.ranked <4x4 : builtin.fp32 > !2;
         v20 = tensor.constant !outlined : tensor.ranked <5x6 : builtin.fp32 > !3;
-        v21 = builtin.constant <builtin.single 0> : builtin.fp32 ;
-        v22 = tensor.splat v21 : tensor.ranked <2x6 : builtin.fp32 >;
-        linear2_out1_v23 = tensor.matmul x2_v1, v20, v22 : tensor.ranked <2x6 : builtin.fp32 > !4;
+        v33 = tensor.constant <tensor.ranked <2x6 : builtin.fp32 > = splat 0> : tensor.ranked <2x6 : builtin.fp32 >;
+        linear2_out1_v23 = tensor.matmul x2_v1, v20, v33 : tensor.ranked <2x6 : builtin.fp32 > !4;
         v24 = tensor.constant !outlined : tensor.ranked <7x8 : builtin.fp32 > !5;
         v25 = tensor.broadcast v24 : tensor.ranked <3x7x8 : builtin.fp32 >;
-        v26 = builtin.constant <builtin.single 0> : builtin.fp32 ;
-        v27 = tensor.splat v26 : tensor.ranked <3x2x8 : builtin.fp32 >;
-        v28 = tensor.batch_matmul x3_v2, v25, v27 : tensor.ranked <3x2x8 : builtin.fp32 >;
+        v34 = tensor.constant <tensor.ranked <3x2x8 : builtin.fp32 > = splat 0> : tensor.ranked <3x2x8 : builtin.fp32 >;
+        v28 = tensor.batch_matmul x3_v2, v25, v34 : tensor.ranked <3x2x8 : builtin.fp32 >;
         v29 = tensor.constant !outlined : tensor.ranked <8 : builtin.fp32 > !6;
         v30 = tensor.broadcast v29 : tensor.ranked <3x2x8 : builtin.fp32 >;
         linear3_out1_v31 = tensor.add v28, v30 : tensor.ranked <3x2x8 : builtin.fp32 > !7;

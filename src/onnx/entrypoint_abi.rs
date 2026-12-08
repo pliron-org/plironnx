@@ -42,7 +42,7 @@ use pliron_tensor::{
     tensor::{bufferize::bufferize, memory_management::MallocFreeTMM},
 };
 
-use crate::onnx::{conversions::OnnxToTensor, ops::ReturnOp as OnnxReturnOp};
+use crate::onnx::{conversions::lower_to_tensor, ops::ReturnOp as OnnxReturnOp};
 
 type OpInserter = IRInserter<DummyListener>;
 type OpRewriter = IRRewriter<DummyListener>;
@@ -74,7 +74,7 @@ pub fn compile_packed_entrypoint(
     entry_name: &str,
 ) -> Result<(LLVMContext, LLVMModule, EntrypointAbi)> {
     let root = module.get_operation();
-    apply_dialect_conversion(ctx, &mut OnnxToTensor, root)?;
+    lower_to_tensor(ctx, root)?;
 
     let model = find_func::<BuiltinFuncOp>(ctx, module, &Identifier::try_from(model_name)?)?;
     let abi = lower_model_outputs(ctx, model)?;
