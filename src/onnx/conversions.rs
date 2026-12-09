@@ -37,6 +37,7 @@ use pliron::{
     },
     value::Value,
 };
+use pliron_common_dialects::index::ops::{IndexAddOp, IndexConstantOp};
 use pliron_llvm::{
     attributes::{FastmathFlagsAttr, IntegerOverflowFlagsAttr},
     op_interfaces::{
@@ -54,16 +55,18 @@ use pliron_tensor::{
         op_interfaces::{
             DynamicDimensionOperandsOp, ReshapeOpInterface, TransposeOpInterface, reduced_shape,
         },
+        ops::SliceParam,
         type_interfaces::{DenseElementTypeHandle, Dimension, MultiDimensionalType, ShapedType},
     },
     tensor::{
-        attributes::ReductionKindAttr,
+        attributes::{PoolParamsAttr, ReductionKindAttr},
         op_interfaces::ElementWiseUnaryTensorOpInterface,
         ops::{
             AddOp as TensorAddOp, BatchMatMulOp, BroadcastOp as TensorBroadcastOp,
-            ConstantOp as TensorConstantOp, DivOp as TensorDivOp, ElementwiseCastOp,
-            ExpOp as TensorExpOp, ExtractOp, LogOp as TensorLogOp, MatMulOp as TensorMatMulOp,
-            MaxOp as TensorMaxOp, MulOp as TensorMulOp, ReduceOp as TensorReduceOp,
+            ConstantOp as TensorConstantOp, ConvOp as TensorConvOp, DivOp as TensorDivOp,
+            ElementwiseCastOp, ExpOp as TensorExpOp, ExtractOp, InsertSliceOp,
+            LogOp as TensorLogOp, MatMulOp as TensorMatMulOp, MaxOp as TensorMaxOp,
+            MulOp as TensorMulOp, PoolOp as TensorPoolOp, ReduceOp as TensorReduceOp,
             ReshapeOp as TensorReshapeOp, SplatOp, SqrtOp as TensorSqrtOp, SubOp as TensorSubOp,
             TransposeOp as TensorTransposeOp,
         },
@@ -74,9 +77,10 @@ use pliron_tensor::{
 use crate::onnx::{
     dim_sizes::{gen_broadcast_dim_size, gen_broadcast_dynamic_dim_sizes, gen_dim_size},
     ops::{
-        AddOp, BroadcastableBinaryOpInterface, CastOp, ConstantOp, DivOp, ExpOp,
-        FloatUnaryOpInterface, LogOp, MatMulOp, MulOp, ReduceMaxOp, ReduceOpInterface, ReduceSumOp,
-        ReluOp, ReshapeOp, SqrtOp, SubOp, TransposeOp, matmul_shapes,
+        AddOp, BroadcastableBinaryOpInterface, CastOp, ConstantOp, ConvOp, DivOp, ExpOp,
+        FloatUnaryOpInterface, LogOp, MatMulOp, MaxPoolOp, MulOp, PadsAttr, ReduceMaxOp,
+        ReduceOpInterface, ReduceSumOp, ReluOp, ReshapeOp, SqrtOp, SubOp, TransposeOp,
+        WindowOpInterface, matmul_shapes,
     },
 };
 
@@ -657,6 +661,100 @@ impl ToTensorDialect for TransposeOp {
     }
 }
 
+/// Lowers `onnx.max_pool` to `tensor.pool <Max>`.
+///
+/// - The input is [padded](pad_input) with the lowest value of the element type.
+/// - The accumulator starts at the lowest value.
+///
+/// ```text
+/// %r = onnx.max_pool %t window [2, 2] strides [2, 2] dilations [1, 1] pads [0, 0] [0, 0]
+///     : tensor<1x3x2x2xf32>   // %t: tensor<1x3x4x4xf32>
+/// ```
+///
+/// becomes:
+///
+/// ```text
+/// %lowest = builtin.constant -inf : f32
+/// %init = tensor.splat %lowest : tensor<1x3x2x2xf32>
+/// %r = tensor.pool <Max, window [2, 2] strides [2, 2] dilations [1, 1]> %t, %init
+///     : tensor<1x3x2x2xf32>
+/// ```
+#[op_interface_impl]
+impl ToTensorDialect for MaxPoolOp {
+    fn rewrite(
+        &self,
+        ctx: &mut Context,
+        rewriter: &mut DialectConversionRewriter,
+        _operands_info: &OperandsInfo,
+    ) -> Result<()> {
+        let result_type = TypedHandle::<RankedTensorType>::from_handle(self.result_type(ctx), ctx)?;
+        let element_type = result_type.deref(ctx).element_type();
+        let lowest = lowest_scalar(ctx, rewriter, element_type)?;
+        let input = pad_input(ctx, rewriter, self.input(ctx), &self.pads(ctx), lowest);
+        let channels = gen_dim_size(ctx, rewriter, self.input(ctx), 1);
+        let accum = gen_window_accum(ctx, rewriter, (input, channels), lowest, result_type);
+        let PoolParamsAttr { window } = self.pool_params(ctx);
+        let op = TensorPoolOp::new(
+            ctx,
+            ReductionKindAttr::Max,
+            PoolParamsAttr { window },
+            self.window_params(ctx),
+            input,
+            accum,
+        );
+        rewriter.append_op(ctx, &op);
+        rewriter.replace_operation(ctx, self.get_operation(), op.get_operation());
+        Ok(())
+    }
+}
+
+/// Lowers `onnx.conv` to `tensor.conv`.
+///
+/// - The input is [padded](pad_input) with zeros.
+/// - The accumulator starts at zero.
+///
+/// ```text
+/// %r = onnx.conv %t, %w strides [1, 1] dilations [1, 1] group 1 pads [0, 0] [0, 0]
+///     : tensor<1x8x26x26xf32>   // %t: tensor<1x1x28x28xf32>, %w: tensor<8x1x3x3xf32>
+/// ```
+///
+/// becomes:
+///
+/// ```text
+/// %zero = builtin.constant 0.0 : f32
+/// %init = tensor.splat %zero : tensor<1x8x26x26xf32>
+/// %r = tensor.conv <strides [1, 1] dilations [1, 1] group 1> %t, %w, %init
+///     : tensor<1x8x26x26xf32>
+/// ```
+#[op_interface_impl]
+impl ToTensorDialect for ConvOp {
+    fn rewrite(
+        &self,
+        ctx: &mut Context,
+        rewriter: &mut DialectConversionRewriter,
+        _operands_info: &OperandsInfo,
+    ) -> Result<()> {
+        let result_type = TypedHandle::<RankedTensorType>::from_handle(self.result_type(ctx), ctx)?;
+        let element_type = result_type.deref(ctx).element_type();
+        let zero = zero_scalar(ctx, rewriter, element_type)?;
+        let input = pad_input(ctx, rewriter, self.input(ctx), &self.pads(ctx), zero);
+        let filter = self.filter(ctx);
+        let channels = gen_dim_size(ctx, rewriter, filter, 0);
+        let accum = gen_window_accum(ctx, rewriter, (input, channels), zero, result_type);
+        let op = TensorConvOp::new(
+            ctx,
+            self.window_params(ctx),
+            self.conv_params(ctx),
+            input,
+            filter,
+            accum,
+        );
+        rewriter.append_op(ctx, &op);
+        rewriter.replace_operation(ctx, self.get_operation(), op.get_operation());
+        Ok(())
+    }
+}
+
 /// Lowers `onnx.matmul` in these steps:
 /// - reshape vector operands to matrices
 /// - broadcast the batch dimensions
@@ -926,6 +1024,108 @@ fn lower_float_unary<T: ElementWiseUnaryTensorOpInterface>(
     };
     rewriter.replace_operation_with_values(ctx, op.get_operation(), vec![result]);
     Ok(())
+}
+
+/// Extend the spatial dimensions of `input` (of shape `[N, C, x...]`) by `pads`,
+/// filled with the scalar `value`.
+///
+/// ```text
+/// %p = pad %t, begin [1, 0], end [2, 0]   // %t: tensor<?x3x4x4xf32>
+/// ```
+///
+/// becomes:
+///
+/// ```text
+/// %n = tensor.dim %t, 0
+/// %dest = tensor.splat %value, %n : tensor<?x3x7x4xf32>
+/// %p = tensor.insert_slice %t into %dest [0, 0, 1, 0] [%n, 3, 4, 4] [1, 1, 1, 1]
+/// ```
+fn pad_input(
+    ctx: &mut Context,
+    rewriter: &mut DialectConversionRewriter,
+    input: Value,
+    pads: &PadsAttr,
+    value: Value,
+) -> Value {
+    if !pads.has_padding() {
+        return input;
+    }
+    let input_type = ranked_tensor_type(ctx, input).expect("a window op input must be ranked");
+    let (element_type, input_shape) = {
+        let input_type = input_type.deref(ctx);
+        (input_type.element_type(), input_type.shape().clone())
+    };
+    let mut padded_shape = input_shape[..2].to_vec();
+    padded_shape.extend(pads.padded_shape(&input_shape[2..]));
+
+    // The size of each input dimension, and of each dynamic padded dimension.
+    let mut sizes = Vec::with_capacity(input_shape.len());
+    let mut dynamic_dims = Vec::new();
+    for (dim, size) in input_shape.iter().enumerate() {
+        match size {
+            Dimension::Static(size) => sizes.push(SliceParam::Static(*size)),
+            Dimension::Dynamic => {
+                let size = gen_dim_size(ctx, rewriter, input, dim);
+                sizes.push(SliceParam::Dynamic(size));
+                let padded_size = match dim.checked_sub(2) {
+                    Some(i) if pads.begin[i] + pads.end[i] != 0 => {
+                        let pad = IndexConstantOp::new(ctx, pads.begin[i] + pads.end[i]);
+                        rewriter.append_op(ctx, &pad);
+                        let add = IndexAddOp::new(ctx, size, pad.get_result(ctx));
+                        rewriter.append_op(ctx, &add);
+                        add.get_result(ctx)
+                    }
+                    _ => size,
+                };
+                dynamic_dims.push(padded_size);
+            }
+        }
+    }
+    let padded_type = RankedTensorType::get(ctx, element_type, padded_shape);
+    let dest = SplatOp::new(ctx, value, dynamic_dims, padded_type);
+    rewriter.append_op(ctx, &dest);
+
+    let offsets = [0, 0]
+        .into_iter()
+        .chain(pads.begin.iter().copied())
+        .map(SliceParam::Static)
+        .collect();
+    let steps = vec![SliceParam::Static(1); input_shape.len()];
+    let insert = InsertSliceOp::new(ctx, input, dest.get_result(ctx), offsets, sizes, steps);
+    rewriter.append_op(ctx, &insert);
+    insert.get_result(ctx)
+}
+
+/// Generate accumulator for a window op: a splat of `value` with `result_type`
+/// (of shape `[N, C', y...]`), where
+/// - `N` is the size of dimension 0 of `input`, and
+/// - `C'` is the size of the output channels `channels`.
+///
+/// The spatial sizes `y...` of `result_type` must be static.
+fn gen_window_accum(
+    ctx: &mut Context,
+    rewriter: &mut DialectConversionRewriter,
+    (input, channels): (Value, Value),
+    value: Value,
+    result_type: TypedHandle<RankedTensorType>,
+) -> Value {
+    let shape = result_type.deref(ctx).shape().clone();
+    assert!(
+        shape[2..]
+            .iter()
+            .all(|dim| matches!(dim, Dimension::Static(_))),
+        "a window op result must have static spatial sizes"
+    );
+    let mut dynamic_dims = Vec::new();
+    if matches!(shape[0], Dimension::Dynamic) {
+        dynamic_dims.push(gen_dim_size(ctx, rewriter, input, 0));
+    }
+    if matches!(shape[1], Dimension::Dynamic) {
+        dynamic_dims.push(channels);
+    }
+    let splat = SplatOp::new(ctx, value, dynamic_dims, result_type);
+    rewriter.append_op(ctx, &splat);
+    splat.get_result(ctx)
 }
 
 /// Lower `source` to `tensor.reduce <kind>`, with an accumulator that starts at `identity`.

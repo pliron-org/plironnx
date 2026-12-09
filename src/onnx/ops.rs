@@ -18,7 +18,7 @@ use pliron::{
     },
     common_traits::Verify,
     context::Context,
-    derive::{op_interface, op_interface_impl, pliron_op},
+    derive::{op_interface, op_interface_impl, pliron_attr, pliron_op},
     dict_key,
     op::{Op, op_cast},
     operation::Operation,
@@ -38,7 +38,8 @@ use pliron_tensor::{
         type_interfaces::{Dimension, MultiDimensionalType, ShapedType},
     },
     tensor::{
-        attributes::CastSignednessAttr,
+        attributes::{CastSignednessAttr, ConvParamsAttr, PoolParamsAttr, WindowParamsAttr},
+        ops::window_counts,
         types::{RankedTensorType, broadcast_shapes},
     },
 };
@@ -1041,6 +1042,589 @@ impl TransposeOp {
         let op = Operation::new_op::<Self>(ctx, vec![result_type.into()], vec![source], vec![], 0);
         op.set_permutation(ctx, permutation);
         op
+    }
+}
+
+/// Spatial dimension padding for [WindowOpInterface] inputs.
+#[pliron_attr(
+    name = "onnx.pads",
+    format = "`[` vec($begin, CharSpace(`,`)) `] [` vec($end, CharSpace(`,`)) `]`",
+    verifier = "succ"
+)]
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+pub struct PadsAttr {
+    /// For each spatial dimension: the number of padding elements before the input.
+    pub begin: Vec<usize>,
+    /// For each spatial dimension: the number of padding elements after the input.
+    pub end: Vec<usize>,
+}
+
+impl PadsAttr {
+    /// Does any spatial dimension have padding?
+    pub fn has_padding(&self) -> bool {
+        self.begin.iter().chain(&self.end).any(|&pad| pad != 0)
+    }
+
+    /// Get the spatial shape of `input_shape` after padding.
+    /// A padded dynamic dimension continues to be represented as dynamic.
+    pub fn padded_shape(&self, input_shape: &[Dimension]) -> Vec<Dimension> {
+        input_shape
+            .iter()
+            .enumerate()
+            .map(|(i, dim)| match dim {
+                Dimension::Static(size) => Dimension::Static(size + self.begin[i] + self.end[i]),
+                Dimension::Dynamic => Dimension::Dynamic,
+            })
+            .collect()
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum WindowOpVerifyErr {
+    #[error("{op}: expected {operand} of rank at least 3, but found {ty}")]
+    RankTooSmall {
+        op: String,
+        operand: &'static str,
+        ty: String,
+    },
+    #[error(
+        "{op}: expected {operand} of rank {input_rank} (the input rank), but found rank {rank}"
+    )]
+    RankMismatch {
+        op: String,
+        operand: &'static str,
+        rank: usize,
+        input_rank: usize,
+    },
+    #[error(
+        "{op}: expected {spatial_rank} element(s) in {param}, one per spatial dimension, but found {len}"
+    )]
+    ParamLength {
+        op: String,
+        param: &'static str,
+        len: usize,
+        spatial_rank: usize,
+    },
+    #[error("{op}: {param} must not contain 0")]
+    ZeroParam { op: String, param: &'static str },
+    #[error("{op}: operands and result must have the same element type")]
+    ElementTypeMismatch { op: String },
+    #[error("{op}: expected {what} to be {expected}, but found {got}")]
+    DimMismatch {
+        op: String,
+        what: String,
+        got: usize,
+        expected: usize,
+    },
+    #[error("{op}: {channels} output channels cannot be split into {group} groups")]
+    ChannelsNotDivisible {
+        op: String,
+        channels: usize,
+        group: usize,
+    },
+    #[error("{op}: the window does not fit in padded spatial input dimension {dim}")]
+    WindowTooLarge { op: String, dim: usize },
+    #[error("{op}: missing {attr}")]
+    MissingAttr { op: String, attr: &'static str },
+}
+
+dict_key!(
+    /// Attribute key for the [WindowParamsAttr] of a [WindowOpInterface] op.
+    ATTR_KEY_WINDOW_PARAMS,
+    "onnx_window_params"
+);
+
+dict_key!(
+    /// Attribute key for the [PadsAttr] of a [WindowOpInterface] op.
+    ATTR_KEY_PADS,
+    "onnx_pads"
+);
+
+/// Window ops slide a window over `input`'s padded spatial dimensions
+/// and combine each window into an element of the result.
+///
+/// - `input` shape: `[N, C, x...]`.
+/// - result shape: `[N, C', y...]`.
+///
+/// where:
+/// - `N`: batch size.
+/// - `C`: number of input channels.
+/// - `C'`: number of output channels, defined by the op.
+/// - `x...`: sizes of one or more spatial dimensions.
+/// - `y[i]`: [window count](pliron_tensor::tensor::ops::window_count) of `x[i]` with its
+///   [padding](PadsAttr).
+///
+/// ### Attribute(s):
+/// | Name | Static Name Identifier | Type |
+/// |------|------------------------| -----|
+/// | onnx_window_params | [ATTR_KEY_WINDOW_PARAMS] | [WindowParamsAttr] |
+/// | onnx_pads | [ATTR_KEY_PADS] | [PadsAttr] |
+#[op_interface]
+pub trait WindowOpInterface: OneResultInterface + OperandNOfType<0, RankedTensorType> {
+    /// Get the input operand.
+    fn input(&self, ctx: &Context) -> Value {
+        self.get_operation().deref(ctx).get_operand(0)
+    }
+
+    /// Verify the op's attributes and operands that [Self::window_shape] needs,
+    /// so that it does not panic.
+    fn verify_window_shape(&self, ctx: &Context) -> Result<()>;
+
+    /// Get the window sizes of all spatial dimensions.
+    fn window_shape(&self, ctx: &Context) -> Vec<Dimension>;
+
+    /// Get the window parameters.
+    fn window_params(&self, ctx: &Context) -> WindowParamsAttr {
+        self.get_operation()
+            .deref(ctx)
+            .attributes
+            .get::<WindowParamsAttr>(&ATTR_KEY_WINDOW_PARAMS)
+            .expect("A window op must have window parameters")
+            .clone()
+    }
+
+    /// Get the padding.
+    fn pads(&self, ctx: &Context) -> PadsAttr {
+        self.get_operation()
+            .deref(ctx)
+            .attributes
+            .get::<PadsAttr>(&ATTR_KEY_PADS)
+            .expect("A window op must have padding")
+            .clone()
+    }
+
+    /// Set the window parameters and the padding.
+    fn set_window(&self, ctx: &mut Context, params: WindowParamsAttr, pads: PadsAttr) {
+        let attributes = &mut self.get_operation().deref_mut(ctx).attributes;
+        attributes.set(ATTR_KEY_WINDOW_PARAMS.clone(), params);
+        attributes.set(ATTR_KEY_PADS.clone(), pads);
+    }
+
+    fn verify(op: &dyn Op, ctx: &Context) -> Result<()>
+    where
+        Self: Sized,
+    {
+        let loc = op.loc(ctx);
+        let op_name = op.get_opid().to_string();
+        let op = op_cast::<dyn WindowOpInterface>(op)
+            .expect("Operation does not implement WindowOpInterface");
+        let input_ty = op.input(ctx).get_type(ctx);
+        let result_ty = op.result_type(ctx);
+        let (Some(input_shape), Some(result_shape)) =
+            (value_shape(ctx, input_ty), value_shape(ctx, result_ty))
+        else {
+            return verify_err!(
+                loc,
+                WindowOpVerifyErr::RankTooSmall {
+                    op: op_name,
+                    operand: "result",
+                    ty: result_ty.disp(ctx).to_string(),
+                }
+            );
+        };
+        if input_shape.len() < 3 {
+            return verify_err!(
+                loc,
+                WindowOpVerifyErr::RankTooSmall {
+                    op: op_name,
+                    operand: "input",
+                    ty: input_ty.disp(ctx).to_string(),
+                }
+            );
+        }
+        if result_shape.len() != input_shape.len() {
+            return verify_err!(
+                loc,
+                WindowOpVerifyErr::RankMismatch {
+                    op: op_name,
+                    operand: "result",
+                    rank: result_shape.len(),
+                    input_rank: input_shape.len(),
+                }
+            );
+        }
+        if value_element_type(ctx, input_ty) != value_element_type(ctx, result_ty) {
+            return verify_err!(loc, WindowOpVerifyErr::ElementTypeMismatch { op: op_name });
+        }
+
+        let attributes = &op.get_operation().deref(ctx).attributes;
+        let Some(params) = attributes
+            .get::<WindowParamsAttr>(&ATTR_KEY_WINDOW_PARAMS)
+            .cloned()
+        else {
+            return verify_err!(
+                loc,
+                WindowOpVerifyErr::MissingAttr {
+                    op: op_name,
+                    attr: "window parameters",
+                }
+            );
+        };
+        let Some(pads) = attributes.get::<PadsAttr>(&ATTR_KEY_PADS).cloned() else {
+            return verify_err!(
+                loc,
+                WindowOpVerifyErr::MissingAttr {
+                    op: op_name,
+                    attr: "padding",
+                }
+            );
+        };
+        op.verify_window_shape(ctx)?;
+        let window_shape = op.window_shape(ctx);
+        let spatial_rank = input_shape.len() - 2;
+        let lengths = [
+            ("strides", params.strides.len(), params.strides.contains(&0)),
+            (
+                "dilations",
+                params.dilations.len(),
+                params.dilations.contains(&0),
+            ),
+            ("begin pads", pads.begin.len(), false),
+            ("end pads", pads.end.len(), false),
+            (
+                "window",
+                window_shape.len(),
+                window_shape.contains(&Dimension::Static(0)),
+            ),
+        ];
+        for (param, len, has_zero) in lengths {
+            if len != spatial_rank {
+                return verify_err!(
+                    loc,
+                    WindowOpVerifyErr::ParamLength {
+                        op: op_name,
+                        param,
+                        len,
+                        spatial_rank,
+                    }
+                );
+            }
+            if has_zero {
+                return verify_err!(loc, WindowOpVerifyErr::ZeroParam { op: op_name, param });
+            }
+        }
+
+        // The batch dimension.
+        if let (Dimension::Static(got), Dimension::Static(expected)) =
+            (&result_shape[0], &input_shape[0])
+            && got != expected
+        {
+            return verify_err!(
+                loc,
+                WindowOpVerifyErr::DimMismatch {
+                    op: op_name,
+                    what: "result dimension 0".to_string(),
+                    got: *got,
+                    expected: *expected,
+                }
+            );
+        }
+        // The spatial dimensions.
+        let padded = pads.padded_shape(&input_shape[2..]);
+        let Some(expected) =
+            window_counts(&padded, &window_shape, &params.strides, &params.dilations)
+        else {
+            let dim = padded
+                .iter()
+                .zip(&window_shape)
+                .enumerate()
+                .find_map(|(dim, sizes)| match sizes {
+                    (Dimension::Static(_), Dimension::Static(_)) => Some(dim),
+                    _ => None,
+                })
+                .unwrap_or_default();
+            return verify_err!(loc, WindowOpVerifyErr::WindowTooLarge { op: op_name, dim });
+        };
+        for (dim, sizes) in result_shape[2..].iter().zip(&expected).enumerate() {
+            if let (Dimension::Static(got), Dimension::Static(expected)) = sizes
+                && got != expected
+            {
+                return verify_err!(
+                    loc,
+                    WindowOpVerifyErr::DimMismatch {
+                        op: op_name,
+                        what: format!("result dimension {}", dim + 2),
+                        got: *got,
+                        expected: *expected,
+                    }
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Max pooling over the padded spatial dimensions of the input, as defined by ONNX `MaxPool`.
+/// Padding elements are excluded when computing the maximum.
+///
+/// - `input` shape: `[N, C, x...]`.
+/// - result shape: `[N, C, y...]`.
+///
+/// where:
+/// - `N`: batch size.
+/// - `C`: number of channels.
+/// - `x...`: sizes of one or more spatial dimensions.
+/// - `y[i]`: [window count](pliron_tensor::tensor::ops::window_count) of `x[i]`
+///   with its [padding](PadsAttr).
+///
+/// ### Operand(s):
+///
+/// | operand | description |
+/// |-----|-------|
+/// | `input` | A float or signed integer tensor of shape `[N, C, x...]`. |
+///
+/// ### Result(s):
+///
+/// | result | description |
+/// |-----|-------|
+/// | `result` | The maximum of each window, of shape `[N, C, y...]`. |
+#[pliron_op(
+    name = "onnx.max_pool",
+    format = "$0 ` ` attr($onnx_pool_params, $PoolParamsAttr) ` ` attr($onnx_window_params, $WindowParamsAttr) ` pads ` attr($onnx_pads, $PadsAttr) ` : ` type($0)",
+    interfaces = [
+        OneOpdInterface,
+        OneResultInterface,
+        OperandNOfType<0, RankedTensorType>,
+    ],
+    attributes = (onnx_pool_params: PoolParamsAttr),
+)]
+pub struct MaxPoolOp;
+
+impl MaxPoolOp {
+    /// Create a new [MaxPoolOp].
+    pub fn new(
+        ctx: &mut Context,
+        input: Value,
+        (pool_params, window_params, pads): (PoolParamsAttr, WindowParamsAttr, PadsAttr),
+        result_type: TypedHandle<RankedTensorType>,
+    ) -> Self {
+        let op = Operation::new_op::<Self>(ctx, vec![result_type.into()], vec![input], vec![], 0);
+        op.set_attr_onnx_pool_params(ctx, pool_params);
+        op.set_window(ctx, window_params, pads);
+        op
+    }
+
+    /// Get the pooling parameters.
+    pub fn pool_params(&self, ctx: &Context) -> PoolParamsAttr {
+        self.get_attr_onnx_pool_params(ctx)
+            .expect("onnx.max_pool must have pooling parameters")
+            .clone()
+    }
+}
+
+#[op_interface_impl]
+impl WindowOpInterface for MaxPoolOp {
+    fn verify_window_shape(&self, ctx: &Context) -> Result<()> {
+        if self.get_attr_onnx_pool_params(ctx).is_none() {
+            return verify_err!(
+                self.loc(ctx),
+                WindowOpVerifyErr::MissingAttr {
+                    op: self.get_opid().to_string(),
+                    attr: "pooling parameters",
+                }
+            );
+        }
+        Ok(())
+    }
+
+    fn window_shape(&self, ctx: &Context) -> Vec<Dimension> {
+        self.pool_params(ctx)
+            .window
+            .into_iter()
+            .map(Dimension::Static)
+            .collect()
+    }
+}
+
+impl Verify for MaxPoolOp {
+    fn verify(&self, ctx: &Context) -> Result<()> {
+        // The channels.
+        let input_shape = value_shape(ctx, self.input(ctx).get_type(ctx))
+            .expect("WindowOpInterface ensures a ranked input");
+        let result_shape = value_shape(ctx, self.result_type(ctx))
+            .expect("WindowOpInterface ensures a ranked result");
+        if let (Dimension::Static(got), Dimension::Static(expected)) =
+            (&result_shape[1], &input_shape[1])
+            && got != expected
+        {
+            return verify_err!(
+                self.loc(ctx),
+                WindowOpVerifyErr::DimMismatch {
+                    op: self.get_opid().to_string(),
+                    what: "result dimension 1".to_string(),
+                    got: *got,
+                    expected: *expected,
+                }
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Convolution over the padded spatial dimensions of the input, without a bias,
+/// as defined by ONNX `Conv`.
+///
+/// - `input` shape: `[N, C, x...]`.
+/// - `filter` shape: `[M, C / G, k...]`.
+/// - result shape: `[N, M, y...]`.
+///
+/// where:
+/// - `N`: batch size.
+/// - `C`: number of input channels.
+/// - `M`: number of output channels.
+/// - `G`: number of channel groups.
+/// - `x...`: sizes of one or more spatial dimensions.
+/// - `k...`: window sizes of the spatial dimensions.
+/// - `y[i]`: [window count](pliron_tensor::tensor::ops::window_count) of `x[i]`
+///   with its [padding](PadsAttr).
+///
+/// ### Operand(s):
+///
+/// | operand | description |
+/// |-----|-------|
+/// | `input` | A tensor of shape `[N, C, x...]`. |
+/// | `filter` | A tensor of shape `[M, C / G, k...]`. |
+///
+/// ### Result(s):
+///
+/// | result | description |
+/// |-----|-------|
+/// | `result` | The convolution, of shape `[N, M, y...]`. |
+#[pliron_op(
+    name = "onnx.conv",
+    format = "$0 `, ` $1 ` ` attr($onnx_window_params, $WindowParamsAttr) ` ` attr($onnx_conv_params, $ConvParamsAttr) ` pads ` attr($onnx_pads, $PadsAttr) ` : ` type($0)",
+    interfaces = [
+        NOpdsInterface<2>,
+        OneResultInterface,
+        OperandNOfType<0, RankedTensorType>,
+        OperandNOfType<1, RankedTensorType>,
+    ],
+    attributes = (onnx_conv_params: ConvParamsAttr),
+)]
+pub struct ConvOp;
+
+impl ConvOp {
+    /// Create a new [ConvOp].
+    pub fn new(
+        ctx: &mut Context,
+        (input, filter): (Value, Value),
+        (conv_params, window_params, pads): (ConvParamsAttr, WindowParamsAttr, PadsAttr),
+        result_type: TypedHandle<RankedTensorType>,
+    ) -> Self {
+        let op = Operation::new_op::<Self>(
+            ctx,
+            vec![result_type.into()],
+            vec![input, filter],
+            vec![],
+            0,
+        );
+        op.set_attr_onnx_conv_params(ctx, conv_params);
+        op.set_window(ctx, window_params, pads);
+        op
+    }
+
+    /// Get the filter operand.
+    pub fn filter(&self, ctx: &Context) -> Value {
+        self.get_operation().deref(ctx).get_operand(1)
+    }
+
+    /// Get the convolution parameters.
+    pub fn conv_params(&self, ctx: &Context) -> ConvParamsAttr {
+        self.get_attr_onnx_conv_params(ctx)
+            .expect("onnx.conv must have convolution parameters")
+            .clone()
+    }
+}
+
+#[op_interface_impl]
+impl WindowOpInterface for ConvOp {
+    fn verify_window_shape(&self, ctx: &Context) -> Result<()> {
+        let input_rank = value_shape(ctx, self.input(ctx).get_type(ctx)).map_or(0, |s| s.len());
+        let filter_rank = value_shape(ctx, self.filter(ctx).get_type(ctx)).map_or(0, |s| s.len());
+        if filter_rank != input_rank {
+            return verify_err!(
+                self.loc(ctx),
+                WindowOpVerifyErr::RankMismatch {
+                    op: self.get_opid().to_string(),
+                    operand: "filter",
+                    rank: filter_rank,
+                    input_rank,
+                }
+            );
+        }
+        Ok(())
+    }
+
+    fn window_shape(&self, ctx: &Context) -> Vec<Dimension> {
+        value_shape(ctx, self.filter(ctx).get_type(ctx)).expect("onnx.conv filter must be ranked")
+            [2..]
+            .to_vec()
+    }
+}
+
+impl Verify for ConvOp {
+    fn verify(&self, ctx: &Context) -> Result<()> {
+        let loc = self.loc(ctx);
+        let op = self.get_opid().to_string();
+        let Some(params) = self.get_attr_onnx_conv_params(ctx).map(|p| p.clone()) else {
+            return verify_err!(
+                loc,
+                WindowOpVerifyErr::MissingAttr {
+                    op,
+                    attr: "convolution parameters",
+                }
+            );
+        };
+        if params.group == 0 {
+            return verify_err!(loc, WindowOpVerifyErr::ZeroParam { op, param: "group" });
+        }
+        let filter_ty = self.filter(ctx).get_type(ctx);
+        let input_ty = self.input(ctx).get_type(ctx);
+        if value_element_type(ctx, filter_ty) != value_element_type(ctx, input_ty) {
+            return verify_err!(loc, WindowOpVerifyErr::ElementTypeMismatch { op });
+        }
+        let filter = value_shape(ctx, filter_ty).expect("onnx.conv filter must be ranked");
+        let input = value_shape(ctx, input_ty).expect("WindowOpInterface ensures a ranked input");
+        let result = value_shape(ctx, self.result_type(ctx))
+            .expect("WindowOpInterface ensures a ranked result");
+        let mismatch = |what: &str, got: &Dimension, expected: Option<usize>| match (got, expected)
+        {
+            (Dimension::Static(got), Some(expected)) if *got != expected => verify_err!(
+                loc.clone(),
+                WindowOpVerifyErr::DimMismatch {
+                    op: op.clone(),
+                    what: what.to_string(),
+                    got: *got,
+                    expected,
+                }
+            ),
+            _ => Ok(()),
+        };
+
+        // The output channels.
+        let channels = match filter[0] {
+            Dimension::Static(channels) => Some(channels),
+            Dimension::Dynamic => None,
+        };
+        mismatch("result dimension 1", &result[1], channels)?;
+        if let Some(channels) = channels
+            && channels % params.group != 0
+        {
+            return verify_err!(
+                loc,
+                WindowOpVerifyErr::ChannelsNotDivisible {
+                    op,
+                    channels,
+                    group: params.group,
+                }
+            );
+        }
+        // The input channels.
+        let input_channels = match filter[1] {
+            Dimension::Static(group_channels) => Some(group_channels * params.group),
+            Dimension::Dynamic => None,
+        };
+        mismatch("input dimension 1", &input[1], input_channels)
     }
 }
 

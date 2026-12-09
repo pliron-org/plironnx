@@ -9,6 +9,7 @@ use onnx_ir::{
     ArgType, Argument, DType, DataId, Node, OnnxGraph, OnnxGraphBuilder, TensorData, ValueSource,
     node::{
         batch_norm::BatchNormConfig,
+        padding::{AutoPad, PaddingConfig1d, PaddingConfig2d},
         reduce::{ReduceAxes, ReduceConfig},
         reshape::ReshapeInput,
     },
@@ -40,9 +41,9 @@ use crate::onnx::{
     attributes::{constant_value_attr, constant_value_attr_from_bytes},
     dim_sizes::DimSizeProduct,
     ops::{
-        AddOp, CastOp, ConstantOp, DivOp, ExpOp, FloatUnaryOpInterface, LogOp, MatMulOp, MulOp,
-        ReduceMaxOp, ReduceSumOp, ReluOp, ReshapeOp, ReturnOp, SqrtOp, SubOp, TransposeOp,
-        matmul_shapes, onnx_reduced_shape,
+        AddOp, CastOp, ConstantOp, ConvOp, DivOp, ExpOp, FloatUnaryOpInterface, LogOp, MatMulOp,
+        MaxPoolOp, MulOp, PadsAttr, ReduceMaxOp, ReduceSumOp, ReluOp, ReshapeOp, ReturnOp, SqrtOp,
+        SubOp, TransposeOp, matmul_shapes, onnx_reduced_shape,
     },
     types::{
         arg_dtype, arg_type_to_type, dtype_to_type, is_arg_element_signed, is_arg_element_unsigned,
@@ -50,7 +51,10 @@ use crate::onnx::{
     },
 };
 use pliron_tensor::memref::type_interfaces::{Dimension, MultiDimensionalType, ShapedType};
-use pliron_tensor::tensor::attributes::CastSignednessAttr;
+use pliron_tensor::tensor::attributes::{
+    CastSignednessAttr, ConvParamsAttr, PoolParamsAttr, WindowParamsAttr,
+};
+use pliron_tensor::tensor::ops::window_count;
 use pliron_tensor::tensor::types::{RankedTensorType, broadcast_shapes, can_broadcast_to};
 
 type OpInserter = IRInserter<DummyListener>;
@@ -95,7 +99,13 @@ pub enum FromOnnxGraphErr {
     #[error(
         "The node `{0}` takes the maximum of unsigned integers or booleans, which is not supported"
     )]
-    UnsignedIntegerReduceMax(String),
+    UnsignedIntegerMax(String),
+    #[error("The node `{node}` uses auto_pad {auto_pad}, which is not supported")]
+    UnsupportedAutoPad { node: String, auto_pad: String },
+    #[error("The node `{0}` needs an input with static spatial sizes")]
+    DynamicSpatialSizes(String),
+    #[error("The window of the node `{0}` does not fit in its padded input")]
+    WindowTooLarge(String),
     #[error("The node `{0}` needs compile-time reduction axes")]
     DynamicReduceAxes(String),
     #[error("The input of the node `{0}` must be a tensor")]
@@ -125,7 +135,8 @@ pub enum FromOnnxGraphErr {
         param: String,
     },
     #[error(
-        "The node `{node}` declares a result dimension size {declared}, but its operands give {inferred}"
+        "The node `{node}` declares a result dimension size {declared}, \
+        but its operands give {inferred}"
     )]
     ShapeConflict {
         node: String,
@@ -443,8 +454,10 @@ fn build_node(
 
         Node::Relu(relu) => {
             expect_arity(node, relu.inputs.len(), 1, relu.outputs.len(), 1)?;
-            // Integer types are signless, and a signless maximum compares signed values.
             if is_arg_element_unsigned(&relu.inputs[0].ty) {
+                // `dtype_to_type` converts unsigned types to signless integers.
+                // `max` on signless integers is a signed comparison,
+                // so we'll end up with an incorrect result.
                 return input_err_noloc!(FromOnnxGraphErr::UnsignedIntegerRelu(relu.name.clone()));
             }
             let input = resolve_operand(ctx, ins, scopes, &relu.inputs[0], &relu.name)?;
@@ -461,15 +474,15 @@ fn build_node(
         }
 
         Node::ReduceMax(reduce) => {
-            // Integer types are signless, and a signless maximum compares signed values.
             let not_signed = |input: &Argument| {
                 is_arg_element_unsigned(&input.ty)
                     || matches!(arg_dtype(&input.ty), Some(DType::Bool(_)))
             };
             if reduce.inputs.first().is_some_and(not_signed) {
-                return input_err_noloc!(FromOnnxGraphErr::UnsignedIntegerReduceMax(
-                    reduce.name.clone()
-                ));
+                // `dtype_to_type` converts unsigned and boolean types to signless integers.
+                // `max` on signless integers is a signed comparison,
+                // so we'll end up with an incorrect result.
+                return input_err_noloc!(FromOnnxGraphErr::UnsignedIntegerMax(reduce.name.clone()));
             }
             build_reduce(
                 ctx,
@@ -560,6 +573,58 @@ fn build_node(
             let scaled = gen_binary(ctx, ins, node, input, factor, input_ty, MulOp::new)?;
             let result = gen_binary(ctx, ins, node, scaled, shift, declared, AddOp::new)?;
             Ok(vec![result])
+        }
+
+        Node::MaxPool1d(pool) => {
+            let config = &pool.config;
+            let window = WindowConfig {
+                kernel: vec![config.kernel_size],
+                strides: vec![config.stride],
+                dilations: vec![config.dilation],
+                pads: pads_1d(&config.padding),
+                auto_pad: config.auto_pad.clone(),
+            };
+            let io = (&pool.inputs[..], &pool.outputs[..]);
+            build_max_pool(ctx, ins, scopes, node, io, window, config.ceil_mode)
+        }
+
+        Node::MaxPool2d(pool) => {
+            let config = &pool.config;
+            let window = WindowConfig {
+                kernel: config.kernel_size.to_vec(),
+                strides: config.strides.to_vec(),
+                dilations: config.dilation.to_vec(),
+                pads: pads_2d(&config.padding),
+                auto_pad: config.auto_pad.clone(),
+            };
+            let io = (&pool.inputs[..], &pool.outputs[..]);
+            build_max_pool(ctx, ins, scopes, node, io, window, config.ceil_mode)
+        }
+
+        Node::Conv1d(conv) => {
+            let config = &conv.config;
+            let window = WindowConfig {
+                kernel: vec![config.kernel_size],
+                strides: vec![config.stride],
+                dilations: vec![config.dilation],
+                pads: pads_1d(&config.padding),
+                auto_pad: config.auto_pad.clone(),
+            };
+            let io = (&conv.inputs[..], &conv.outputs[..]);
+            build_conv(ctx, ins, scopes, node, io, window, config.groups)
+        }
+
+        Node::Conv2d(conv) => {
+            let config = &conv.config;
+            let window = WindowConfig {
+                kernel: config.kernel_size.to_vec(),
+                strides: config.stride.to_vec(),
+                dilations: config.dilation.to_vec(),
+                pads: pads_2d(&config.padding),
+                auto_pad: config.auto_pad.clone(),
+            };
+            let io = (&conv.inputs[..], &conv.outputs[..]);
+            build_conv(ctx, ins, scopes, node, io, window, config.groups)
         }
 
         Node::Cast(cast) => {
@@ -745,6 +810,216 @@ fn build_reduce<T: Op>(
         Some(declared),
         new_op,
     )?;
+    Ok(vec![result])
+}
+
+/// Spatial window of an ONNX sliding window node.
+struct WindowConfig {
+    kernel: Vec<usize>,
+    strides: Vec<usize>,
+    dilations: Vec<usize>,
+    pads: PadsAttr,
+    auto_pad: AutoPad,
+}
+
+/// Get [PadsAttr] of a 1-D window.
+fn pads_1d(padding: &PaddingConfig1d) -> PadsAttr {
+    match *padding {
+        PaddingConfig1d::Valid => PadsAttr {
+            begin: vec![0],
+            end: vec![0],
+        },
+        PaddingConfig1d::Explicit(left, right) => PadsAttr {
+            begin: vec![left],
+            end: vec![right],
+        },
+    }
+}
+
+/// Get [PadsAttr] of a 2-D window.
+fn pads_2d(padding: &PaddingConfig2d) -> PadsAttr {
+    match *padding {
+        PaddingConfig2d::Valid => PadsAttr {
+            begin: vec![0, 0],
+            end: vec![0, 0],
+        },
+        PaddingConfig2d::Explicit(top, left, bottom, right) => PadsAttr {
+            begin: vec![top, left],
+            end: vec![bottom, right],
+        },
+    }
+}
+
+impl WindowConfig {
+    /// Get window parameters of a [WindowOpInterface] op.
+    ///
+    /// [WindowOpInterface]: crate::onnx::ops::WindowOpInterface
+    fn window_params(&self) -> WindowParamsAttr {
+        WindowParamsAttr {
+            strides: self.strides.clone(),
+            dilations: self.dilations.clone(),
+        }
+    }
+
+    /// Get static spatial sizes of `input` (of shape `[N, C, x...]`).
+    fn spatial_sizes(&self, ctx: &Context, node: &Node, input: Value) -> Result<Vec<usize>> {
+        if matches!(self.auto_pad, AutoPad::SameUpper | AutoPad::SameLower) {
+            return input_err_noloc!(FromOnnxGraphErr::UnsupportedAutoPad {
+                node: node.name().to_string(),
+                auto_pad: self.auto_pad.to_string(),
+            });
+        }
+        let shape = value_shape(ctx, input.get_type(ctx))
+            .filter(|shape| shape.len() == self.kernel.len() + 2)
+            .ok_or_else(|| input_error_noloc!(FromOnnxGraphErr::NotATensor(node.name().into())))?;
+        shape[2..]
+            .iter()
+            .map(|dim| match dim {
+                Dimension::Static(size) => Ok(*size),
+                Dimension::Dynamic => input_err_noloc!(FromOnnxGraphErr::DynamicSpatialSizes(
+                    node.name().to_string()
+                )),
+            })
+            .collect()
+    }
+
+    /// Get static spatial result sizes for spatial `input_sizes`.
+    fn output_sizes(&self, node: &Node, input_sizes: &[usize]) -> Result<Vec<usize>> {
+        (0..input_sizes.len())
+            .map(|i| {
+                let padded = input_sizes[i] + self.pads.begin[i] + self.pads.end[i];
+                window_count(padded, self.kernel[i], self.strides[i], self.dilations[i]).ok_or_else(
+                    || {
+                        input_error_noloc!(FromOnnxGraphErr::WindowTooLarge(
+                            node.name().to_string()
+                        ))
+                    },
+                )
+            })
+            .collect()
+    }
+
+    /// Extend the end pads to implement ONNX `ceil_mode`.
+    ///
+    /// The window count of each spatial dimension is rounded up.
+    /// A window that starts in the end padding is not counted.
+    fn pad_for_ceil_mode(&mut self, input_sizes: &[usize]) {
+        for i in 0..input_sizes.len() {
+            let padded = input_sizes[i] + self.pads.begin[i] + self.pads.end[i];
+            let span = self.dilations[i] * (self.kernel[i] - 1) + 1;
+            let Some(rest) = padded.checked_sub(span) else {
+                // `output_sizes` reports that the window does not fit.
+                continue;
+            };
+            let mut count = rest.div_ceil(self.strides[i]) + 1;
+            if (count - 1) * self.strides[i] >= input_sizes[i] + self.pads.begin[i] {
+                count -= 1;
+            }
+            let needed = (count - 1) * self.strides[i] + span;
+            self.pads.end[i] += needed.saturating_sub(padded);
+        }
+    }
+}
+
+/// Build an ONNX `MaxPool` node.
+///
+/// Padding elements are excluded when computing the maximum.
+fn build_max_pool(
+    ctx: &mut Context,
+    ins: &mut OpInserter,
+    scopes: &mut ValueScopes,
+    node: &Node,
+    (inputs, outputs): (&[Argument], &[Argument]),
+    mut window: WindowConfig,
+    ceil_mode: bool,
+) -> Result<Vec<Value>> {
+    // Optional `Indices` output is not supported.
+    expect_arity(node, inputs.len(), 1, outputs.len(), 1)?;
+    if is_arg_element_unsigned(&inputs[0].ty)
+        || matches!(arg_dtype(&inputs[0].ty), Some(DType::Bool(_)))
+    {
+        // `dtype_to_type` converts unsigned and boolean types to signless integers.
+        // `max` on signless integers is a signed comparison,
+        // so we'll end up with an incorrect result.
+        return input_err_noloc!(FromOnnxGraphErr::UnsignedIntegerMax(
+            node.name().to_string()
+        ));
+    }
+    let input = resolve_operand(ctx, ins, scopes, &inputs[0], node.name())?;
+    let spatial = window.spatial_sizes(ctx, node, input)?;
+    if ceil_mode {
+        window.pad_for_ceil_mode(&spatial);
+    }
+    let input_shape = value_shape(ctx, input.get_type(ctx)).expect("checked to be ranked");
+    let mut inferred = input_shape[..2].to_vec();
+    inferred.extend(
+        window
+            .output_sizes(node, &spatial)?
+            .into_iter()
+            .map(Dimension::Static),
+    );
+    let declared = arg_type_to_type(ctx, &outputs[0].ty)?;
+    let result_ty = TypedHandle::<RankedTensorType>::from_handle(
+        refine_result_type(ctx, node, declared, Some(inferred))?,
+        ctx,
+    )?;
+    let pool_params = PoolParamsAttr {
+        window: window.kernel.clone(),
+    };
+    let params = (pool_params, window.window_params(), window.pads);
+    let op = MaxPoolOp::new(ctx, input, params, result_ty);
+    ins.append_op(ctx, &op);
+    Ok(vec![op.get_result(ctx)])
+}
+
+/// Build an ONNX `Conv` node.
+///
+/// The optional bias is added along channel dimension 1.
+fn build_conv(
+    ctx: &mut Context,
+    ins: &mut OpInserter,
+    scopes: &mut ValueScopes,
+    node: &Node,
+    (inputs, outputs): (&[Argument], &[Argument]),
+    window: WindowConfig,
+    group: usize,
+) -> Result<Vec<Value>> {
+    let num_inputs = inputs.len().clamp(2, 3);
+    expect_arity(node, inputs.len(), num_inputs, outputs.len(), 1)?;
+    let input = resolve_operand(ctx, ins, scopes, &inputs[0], node.name())?;
+    let filter = resolve_operand(ctx, ins, scopes, &inputs[1], node.name())?;
+    let spatial = window.spatial_sizes(ctx, node, input)?;
+    let input_shape = value_shape(ctx, input.get_type(ctx)).expect("checked to be ranked");
+    let filter_shape = value_shape(ctx, filter.get_type(ctx))
+        .ok_or_else(|| input_error_noloc!(FromOnnxGraphErr::NotATensor(node.name().into())))?;
+    let mut inferred = vec![input_shape[0].clone(), filter_shape[0].clone()];
+    inferred.extend(
+        window
+            .output_sizes(node, &spatial)?
+            .into_iter()
+            .map(Dimension::Static),
+    );
+    let declared = arg_type_to_type(ctx, &outputs[0].ty)?;
+    let result_ty = TypedHandle::<RankedTensorType>::from_handle(
+        refine_result_type(ctx, node, declared, Some(inferred))?,
+        ctx,
+    )?;
+    let params = (
+        ConvParamsAttr { group },
+        window.window_params(),
+        window.pads,
+    );
+    let op = ConvOp::new(ctx, (input, filter), params, result_ty);
+    ins.append_op(ctx, &op);
+    let mut result = op.get_result(ctx);
+
+    if let Some(bias) = inputs.get(2)
+        && !matches!(bias.value_source, ValueSource::Optional)
+    {
+        let bias = resolve_operand(ctx, ins, scopes, bias, node.name())?;
+        let bias = gen_channel_param(ctx, ins, node, bias, result)?;
+        result = gen_binary(ctx, ins, node, result, bias, declared, AddOp::new)?;
+    }
     Ok(vec![result])
 }
 

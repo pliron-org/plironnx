@@ -44,6 +44,17 @@ fn main() {
         "batch_norm/batch_norm_runtime.onnx",
         "log_softmax/log_softmax.onnx",
         "transpose/transpose.onnx",
+        "conv1d/conv1d.onnx",
+        "conv2d/conv2d.onnx",
+        "conv/conv1d_asymmetric_padding.onnx",
+        "conv/conv2d_asymmetric_padding.onnx",
+        "maxpool1d/maxpool1d.onnx",
+        "maxpool2d/maxpool2d.onnx",
+        "maxpool1d_ceil_mode/maxpool1d_ceil_mode.onnx",
+        "maxpool2d_ceil_mode/maxpool2d_ceil_mode.onnx",
+        "maxpool/maxpool1d_asymmetric_padding.onnx",
+        "maxpool/maxpool2d_asymmetric_padding.onnx",
+        "../../../examples/onnx-inference/src/model/mnist.onnx",
     ]
     .map(|model| common::onnx_tests_dir().join(model));
     let local_models = [
