@@ -1,0 +1,23 @@
+builtin.module @onnx_module 
+{
+  ^block1v1():
+    builtin.func @model: builtin.function <(tensor.ranked <1x2x3x5 : builtin.fp32 >) -> (tensor.ranked <1x18x3x5 : builtin.fp32 >)> 
+    {
+      ^entry_block2v1(onnx_concat_0_v0: tensor.ranked <1x2x3x5 : builtin.fp32 >) !0:
+        v3 = tensor.empty  : tensor.ranked <1x4x3x5 : builtin.fp32 >;
+        v4 = tensor.insert_slice onnx_concat_0_v0 into v3 [0, 0, 0, 0] [1, 2, 3, 5] [1, 1, 1, 1] : tensor.ranked <1x4x3x5 : builtin.fp32 >;
+        concat1_out1_v5 = tensor.insert_slice onnx_concat_0_v0 into v4 [0, 2, 0, 0] [1, 2, 3, 5] [1, 1, 1, 1] : tensor.ranked <1x4x3x5 : builtin.fp32 > !1;
+        v6 = tensor.empty  : tensor.ranked <1x18x3x5 : builtin.fp32 >;
+        v7 = tensor.insert_slice onnx_concat_0_v0 into v6 [0, 0, 0, 0] [1, 2, 3, 5] [1, 1, 1, 1] : tensor.ranked <1x18x3x5 : builtin.fp32 >;
+        v8 = tensor.insert_slice concat1_out1_v5 into v7 [0, 2, 0, 0] [1, 4, 3, 5] [1, 1, 1, 1] : tensor.ranked <1x18x3x5 : builtin.fp32 >;
+        v9 = tensor.insert_slice concat1_out1_v5 into v8 [0, 6, 0, 0] [1, 4, 3, 5] [1, 1, 1, 1] : tensor.ranked <1x18x3x5 : builtin.fp32 >;
+        v10 = tensor.insert_slice concat1_out1_v5 into v9 [0, 10, 0, 0] [1, 4, 3, 5] [1, 1, 1, 1] : tensor.ranked <1x18x3x5 : builtin.fp32 >;
+        concat2_out1_v11 = tensor.insert_slice concat1_out1_v5 into v10 [0, 14, 0, 0] [1, 4, 3, 5] [1, 1, 1, 1] : tensor.ranked <1x18x3x5 : builtin.fp32 > !2;
+        onnx.return concat2_out1_v11
+    }
+}
+
+outlined_attributes:
+!0 = [builtin_given_names = builtin.given_names [onnx_concat_0]]
+!1 = [builtin_given_names = builtin.given_names [concat1_out1]]
+!2 = [builtin_given_names = builtin.given_names [concat2_out1]]

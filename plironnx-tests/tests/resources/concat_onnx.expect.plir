@@ -1,0 +1,16 @@
+builtin.module @onnx_module 
+{
+  ^block1v1():
+    builtin.func @model: builtin.function <(tensor.ranked <1x2x3x5 : builtin.fp32 >) -> (tensor.ranked <1x18x3x5 : builtin.fp32 >)> 
+    {
+      ^entry_block2v1(onnx_concat_0_v0: tensor.ranked <1x2x3x5 : builtin.fp32 >) !0:
+        concat1_out1_v1 = onnx.concat onnx_concat_0_v0, onnx_concat_0_v0 dim 1 : tensor.ranked <1x4x3x5 : builtin.fp32 > !1;
+        concat2_out1_v2 = onnx.concat onnx_concat_0_v0, concat1_out1_v1, concat1_out1_v1, concat1_out1_v1, concat1_out1_v1 dim 1 : tensor.ranked <1x18x3x5 : builtin.fp32 > !2;
+        onnx.return concat2_out1_v2
+    }
+}
+
+outlined_attributes:
+!0 = [builtin_given_names = builtin.given_names [onnx_concat_0]]
+!1 = [builtin_given_names = builtin.given_names [concat1_out1]]
+!2 = [builtin_given_names = builtin.given_names [concat2_out1]]

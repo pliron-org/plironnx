@@ -1,0 +1,33 @@
+builtin.module @onnx_module 
+{
+  ^block1v1():
+    builtin.func @model: builtin.function <(tensor.ranked <1x1x5x5 : builtin.fp32 >) -> (tensor.ranked <1x1x1x4 : builtin.fp32 >, tensor.ranked <1x1x3x6 : builtin.fp32 >, tensor.ranked <1x1x3x6 : builtin.fp32 >)> 
+    {
+      ^entry_block2v1(x_v0: tensor.ranked <1x1x5x5 : builtin.fp32 >) !0:
+        v26 = tensor.constant <tensor.ranked <1x1x1x4 : builtin.fp32 > = splat 0> : tensor.ranked <1x1x1x4 : builtin.fp32 >;
+        v7 = tensor.pool <Sum, window [4, 2] strides [2, 1] dilations [1, 1]> x_v0, v26 : tensor.ranked <1x1x1x4 : builtin.fp32 >;
+        v8 = tensor.constant <tensor.ranked <1x1x1x4 : builtin.fp32 > = splat 8> : tensor.ranked <1x1x1x4 : builtin.fp32 >;
+        averagepool2d1_out1_v9 = tensor.div v7, v8 : tensor.ranked <1x1x1x4 : builtin.fp32 > !1;
+        v27 = tensor.constant <tensor.ranked <1x1x9x7 : builtin.fp32 > = splat 0> : tensor.ranked <1x1x9x7 : builtin.fp32 >;
+        v12 = tensor.insert_slice x_v0 into v27 [0, 0, 2, 1] [1, 1, 5, 5] [1, 1, 1, 1] : tensor.ranked <1x1x9x7 : builtin.fp32 >;
+        v28 = tensor.constant <tensor.ranked <1x1x3x6 : builtin.fp32 > = splat 0> : tensor.ranked <1x1x3x6 : builtin.fp32 >;
+        v15 = tensor.pool <Sum, window [4, 2] strides [2, 1] dilations [1, 1]> v12, v28 : tensor.ranked <1x1x3x6 : builtin.fp32 >;
+        v16 = tensor.constant <tensor.ranked <1x1x3x6 : builtin.fp32 > = splat 8> : tensor.ranked <1x1x3x6 : builtin.fp32 >;
+        averagepool2d2_out1_v17 = tensor.div v15, v16 : tensor.ranked <1x1x3x6 : builtin.fp32 > !2;
+        v29 = tensor.constant <tensor.ranked <1x1x9x7 : builtin.fp32 > = splat 0> : tensor.ranked <1x1x9x7 : builtin.fp32 >;
+        v20 = tensor.insert_slice x_v0 into v29 [0, 0, 2, 1] [1, 1, 5, 5] [1, 1, 1, 1] : tensor.ranked <1x1x9x7 : builtin.fp32 >;
+        v30 = tensor.constant <tensor.ranked <1x1x3x6 : builtin.fp32 > = splat 0> : tensor.ranked <1x1x3x6 : builtin.fp32 >;
+        v23 = tensor.pool <Sum, window [4, 2] strides [2, 1] dilations [1, 1]> v20, v30 : tensor.ranked <1x1x3x6 : builtin.fp32 >;
+        v24 = tensor.constant !outlined : tensor.ranked <1x1x3x6 : builtin.fp32 > !3;
+        averagepool2d3_out1_v25 = tensor.div v23, v24 : tensor.ranked <1x1x3x6 : builtin.fp32 > !4;
+        onnx.return averagepool2d1_out1_v9, averagepool2d2_out1_v17, averagepool2d3_out1_v25
+    }
+}
+
+outlined_attributes:
+!0 = [builtin_given_names = builtin.given_names [x]]
+!1 = [builtin_given_names = builtin.given_names [averagepool2d1_out1]]
+!2 = [builtin_given_names = builtin.given_names [averagepool2d2_out1]]
+!3 = [tensor_constant_value = !5]
+!4 = [builtin_given_names = builtin.given_names [averagepool2d3_out1]]
+!5 = memref.dense_elements <tensor.ranked <1x1x3x6 : builtin.fp32 > = [2, 4, 4, 4, 4, 2, 4, 8, 8, 8, 8, 4, 3, 6, 6, 6, 6, 3]>

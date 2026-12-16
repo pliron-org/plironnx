@@ -41,16 +41,17 @@ use crate::onnx::{
     attributes::{constant_value_attr, constant_value_attr_from_bytes},
     dim_sizes::DimSizeProduct,
     ops::{
-        AddOp, CastOp, ConstantOp, ConvOp, DivOp, ExpOp, FloatUnaryOpInterface, LogOp, MatMulOp,
-        MaxPoolOp, MulOp, PadsAttr, ReduceMaxOp, ReduceSumOp, ReluOp, ReshapeOp, ReturnOp, SqrtOp,
-        SubOp, TransposeOp, matmul_shapes, onnx_reduced_shape,
+        AddOp, AveragePoolOp, CastOp, ConcatOp, ConstantOp, ConvOp, DivOp, ExpOp,
+        FloatUnaryOpInterface, LogOp, MatMulOp, MaxPoolOp, MulOp, PadsAttr, ReduceMaxOp,
+        ReduceSumOp, ReluOp, ReshapeOp, ReturnOp, SqrtOp, SubOp, TransposeOp, concat_shape,
+        matmul_shapes, onnx_reduced_shape,
     },
     types::{
         arg_dtype, arg_type_to_type, dtype_to_type, is_arg_element_signed, is_arg_element_unsigned,
         value_shape,
     },
 };
-use pliron_tensor::memref::type_interfaces::{Dimension, MultiDimensionalType, ShapedType};
+use pliron_tensor::memref::type_interfaces::{Dimension, MultiDimensionalType, Shape, ShapedType};
 use pliron_tensor::tensor::attributes::{
     CastSignednessAttr, ConvParamsAttr, PoolParamsAttr, WindowParamsAttr,
 };
@@ -106,6 +107,8 @@ pub enum FromOnnxGraphErr {
     DynamicSpatialSizes(String),
     #[error("The window of the node `{0}` does not fit in its padded input")]
     WindowTooLarge(String),
+    #[error("The inputs of the node `{node}` cannot be concatenated along axis {axis}")]
+    NotConcatenable { node: String, axis: usize },
     #[error("The node `{0}` needs compile-time reduction axes")]
     DynamicReduceAxes(String),
     #[error("The input of the node `{0}` must be a tensor")]
@@ -135,13 +138,13 @@ pub enum FromOnnxGraphErr {
         param: String,
     },
     #[error(
-        "The node `{node}` declares a result dimension size {declared}, \
-        but its operands give {inferred}"
+        "The node `{node}` declares the result shape <{declared}>, \
+        but its operands give <{inferred}>"
     )]
     ShapeConflict {
         node: String,
-        declared: String,
-        inferred: String,
+        declared: Shape,
+        inferred: Shape,
     },
 }
 
@@ -601,6 +604,34 @@ fn build_node(
             build_max_pool(ctx, ins, scopes, node, io, window, config.ceil_mode)
         }
 
+        Node::AveragePool1d(pool) => {
+            let config = &pool.config;
+            let window = WindowConfig {
+                kernel: vec![config.kernel_size],
+                strides: vec![config.stride],
+                dilations: vec![config.dilation],
+                pads: pads_1d(&config.padding),
+                auto_pad: config.auto_pad.clone(),
+            };
+            let io = (&pool.inputs[..], &pool.outputs[..]);
+            let modes = (config.ceil_mode, config.count_include_pad);
+            build_average_pool(ctx, ins, scopes, node, io, window, modes)
+        }
+
+        Node::AveragePool2d(pool) => {
+            let config = &pool.config;
+            let window = WindowConfig {
+                kernel: config.kernel_size.to_vec(),
+                strides: config.strides.to_vec(),
+                dilations: config.dilation.to_vec(),
+                pads: pads_2d(&config.padding),
+                auto_pad: config.auto_pad.clone(),
+            };
+            let io = (&pool.inputs[..], &pool.outputs[..]);
+            let modes = (config.ceil_mode, config.count_include_pad);
+            build_average_pool(ctx, ins, scopes, node, io, window, modes)
+        }
+
         Node::Conv1d(conv) => {
             let config = &conv.config;
             let window = WindowConfig {
@@ -627,6 +658,34 @@ fn build_node(
             build_conv(ctx, ins, scopes, node, io, window, config.groups)
         }
 
+        Node::Concat(concat) => {
+            let (inputs, outputs) = (&concat.inputs, &concat.outputs);
+            expect_arity(node, inputs.len(), inputs.len().max(1), outputs.len(), 1)?;
+            let axis = concat.config.axis;
+            let inputs = inputs
+                .iter()
+                .map(|input| resolve_operand(ctx, ins, scopes, input, &concat.name))
+                .collect::<Result<Vec<Value>>>()?;
+            let shapes = inputs
+                .iter()
+                .map(|input| value_shape(ctx, input.get_type(ctx)).unwrap_or_default())
+                .collect::<Vec<_>>();
+            let inferred = concat_shape(&shapes, axis).ok_or_else(|| {
+                input_error_noloc!(FromOnnxGraphErr::NotConcatenable {
+                    node: concat.name.clone(),
+                    axis,
+                })
+            })?;
+            let declared = arg_type_to_type(ctx, &outputs[0].ty)?;
+            let result_ty = TypedHandle::<RankedTensorType>::from_handle(
+                refine_result_type(ctx, node, declared, Some(inferred))?,
+                ctx,
+            )?;
+            let op = ConcatOp::new(ctx, inputs, axis, result_ty);
+            ins.append_op(ctx, &op);
+            Ok(vec![op.get_result(ctx)])
+        }
+
         Node::Cast(cast) => {
             expect_arity(node, cast.inputs.len(), 1, cast.outputs.len(), 1)?;
             let input = resolve_operand(ctx, ins, scopes, &cast.inputs[0], &cast.name)?;
@@ -649,10 +708,10 @@ fn build_node(
             let input = resolve_operand(ctx, ins, scopes, &flatten.inputs[0], &flatten.name)?;
             let declared = arg_type_to_type(ctx, &flatten.outputs[0].ty)?;
             let inferred = value_shape(ctx, input.get_type(ctx))
-                .filter(|shape| flatten.config.axis <= shape.len())
+                .filter(|shape| flatten.config.axis <= shape.rank())
                 .map(|shape| {
                     let (outer, inner) = shape.split_at(flatten.config.axis);
-                    vec![dimension_product(outer), dimension_product(inner)]
+                    vec![dimension_product(outer), dimension_product(inner)].into()
                 });
             let result_ty = TypedHandle::<RankedTensorType>::from_handle(
                 refine_result_type(ctx, node, declared, inferred)?,
@@ -661,7 +720,7 @@ fn build_node(
             let axis = flatten.config.axis;
             let result_shape = result_ty.deref(ctx).shape().clone();
             let input_rank =
-                value_shape(ctx, input.get_type(ctx)).map_or(axis, |shape| shape.len());
+                value_shape(ctx, input.get_type(ctx)).map_or(axis, |shape| shape.rank());
             let dynamic_dims = [0..axis, axis..input_rank]
                 .into_iter()
                 .zip(&result_shape)
@@ -794,7 +853,7 @@ fn build_reduce<T: Op>(
         return input_err_noloc!(FromOnnxGraphErr::DynamicReduceAxes(node.name().to_string()));
     };
     let input = resolve_operand(ctx, ins, scopes, &inputs[0], node.name())?;
-    let rank = value_shape(ctx, input.get_type(ctx)).map_or(0, |shape| shape.len());
+    let rank = value_shape(ctx, input.get_type(ctx)).map_or(0, |shape| shape.rank());
     let reduced_dims = match (axes.is_empty(), config.noop_with_empty_axes) {
         (true, true) => return Ok(vec![input]),
         (true, false) => (0..rank).collect(),
@@ -870,7 +929,7 @@ impl WindowConfig {
             });
         }
         let shape = value_shape(ctx, input.get_type(ctx))
-            .filter(|shape| shape.len() == self.kernel.len() + 2)
+            .filter(|shape| shape.rank() == self.kernel.len() + 2)
             .ok_or_else(|| input_error_noloc!(FromOnnxGraphErr::NotATensor(node.name().into())))?;
         shape[2..]
             .iter()
@@ -946,6 +1005,56 @@ fn build_max_pool(
         ));
     }
     let input = resolve_operand(ctx, ins, scopes, &inputs[0], node.name())?;
+    let result_ty = prepare_pool(ctx, node, input, &outputs[0], &mut window, ceil_mode)?;
+    let pool_params = PoolParamsAttr {
+        window: window.kernel.clone(),
+    };
+    let params = (pool_params, window.window_params(), window.pads);
+    let op = MaxPoolOp::new(ctx, input, params, result_ty);
+    ins.append_op(ctx, &op);
+    Ok(vec![op.get_result(ctx)])
+}
+
+/// Build an ONNX `AveragePool` node.
+fn build_average_pool(
+    ctx: &mut Context,
+    ins: &mut OpInserter,
+    scopes: &mut ValueScopes,
+    node: &Node,
+    (inputs, outputs): (&[Argument], &[Argument]),
+    mut window: WindowConfig,
+    (ceil_mode, count_include_pad): (bool, bool),
+) -> Result<Vec<Value>> {
+    expect_arity(node, inputs.len(), 1, outputs.len(), 1)?;
+    let input = resolve_operand(ctx, ins, scopes, &inputs[0], node.name())?;
+    // The end pads added for `ceil_mode` are never counted.
+    let counted_pads = if count_include_pad {
+        window.pads.clone()
+    } else {
+        PadsAttr {
+            begin: vec![0; window.kernel.len()],
+            end: vec![0; window.kernel.len()],
+        }
+    };
+    let result_ty = prepare_pool(ctx, node, input, &outputs[0], &mut window, ceil_mode)?;
+    let pool_params = PoolParamsAttr {
+        window: window.kernel.clone(),
+    };
+    let params = (pool_params, window.window_params(), window.pads);
+    let op = AveragePoolOp::new(ctx, input, params, counted_pads, result_ty);
+    ins.append_op(ctx, &op);
+    Ok(vec![op.get_result(ctx)])
+}
+
+/// Extend the `window` pads for `ceil_mode`, and compute the result type of pooling `input`.
+fn prepare_pool(
+    ctx: &Context,
+    node: &Node,
+    input: Value,
+    output: &Argument,
+    window: &mut WindowConfig,
+    ceil_mode: bool,
+) -> Result<TypedHandle<RankedTensorType>> {
     let spatial = window.spatial_sizes(ctx, node, input)?;
     if ceil_mode {
         window.pad_for_ceil_mode(&spatial);
@@ -958,18 +1067,11 @@ fn build_max_pool(
             .into_iter()
             .map(Dimension::Static),
     );
-    let declared = arg_type_to_type(ctx, &outputs[0].ty)?;
-    let result_ty = TypedHandle::<RankedTensorType>::from_handle(
-        refine_result_type(ctx, node, declared, Some(inferred))?,
+    let declared = arg_type_to_type(ctx, &output.ty)?;
+    TypedHandle::<RankedTensorType>::from_handle(
+        refine_result_type(ctx, node, declared, Some(inferred.into()))?,
         ctx,
-    )?;
-    let pool_params = PoolParamsAttr {
-        window: window.kernel.clone(),
-    };
-    let params = (pool_params, window.window_params(), window.pads);
-    let op = MaxPoolOp::new(ctx, input, params, result_ty);
-    ins.append_op(ctx, &op);
-    Ok(vec![op.get_result(ctx)])
+    )
 }
 
 /// Build an ONNX `Conv` node.
@@ -1001,7 +1103,7 @@ fn build_conv(
     );
     let declared = arg_type_to_type(ctx, &outputs[0].ty)?;
     let result_ty = TypedHandle::<RankedTensorType>::from_handle(
-        refine_result_type(ctx, node, declared, Some(inferred))?,
+        refine_result_type(ctx, node, declared, Some(inferred.into()))?,
         ctx,
     )?;
     let params = (
@@ -1099,7 +1201,7 @@ fn gen_reduce<T: Op>(
         None => inferred_ty,
     };
     let reduce_ty =
-        if value_shape(ctx, result_ty).is_some_and(|shape| shape.len() == inferred.len()) {
+        if value_shape(ctx, result_ty).is_some_and(|shape| shape.rank() == inferred.rank()) {
             result_ty
         } else {
             inferred_ty
@@ -1177,7 +1279,7 @@ fn gen_reshape_dynamic_dim_sizes(
     reshape_result_ty: TypedHandle<RankedTensorType>,
 ) -> Result<Vec<Value>> {
     let result_shape = reshape_result_ty.deref(ctx).shape().clone();
-    let input_rank = value_shape(ctx, reshape_input.get_type(ctx)).map_or(0, |shape| shape.len());
+    let input_rank = value_shape(ctx, reshape_input.get_type(ctx)).map_or(0, |shape| shape.rank());
     let not_computable = |ctx: &Context| {
         let result_ty: TypeHandle = reshape_result_ty.into();
         input_err_noloc!(FromOnnxGraphErr::DynamicReshapeResult {
@@ -1185,7 +1287,7 @@ fn gen_reshape_dynamic_dim_sizes(
             result: result_ty.disp(ctx).to_string(),
         })
     };
-    if spec.len() != result_shape.len() {
+    if spec.len() != result_shape.rank() {
         return not_computable(ctx);
     }
 
@@ -1205,7 +1307,7 @@ fn gen_reshape_dynamic_dim_sizes(
         }
         let size = if spec[dim] == -1 {
             // `reshape_input` element count / product of the other result dimension sizes.
-            (0..result_shape.len())
+            (0..result_shape.rank())
                 .filter(|other| *other != dim)
                 .map(known_result_dim_size)
                 .collect::<Option<Vec<_>>>()
@@ -1236,11 +1338,8 @@ fn gen_reshape_dynamic_dim_sizes(
 
 /// Product of `dims`, or [Dimension::Dynamic] if one of `dims` is dynamic.
 fn dimension_product(dims: &[Dimension]) -> Dimension {
-    dims.iter()
-        .try_fold(1, |product, dim| match dim {
-            Dimension::Static(size) => Some(product * size),
-            Dimension::Dynamic => None,
-        })
+    Shape::from(dims.to_vec())
+        .num_elements()
         .map_or(Dimension::Dynamic, Dimension::Static)
 }
 
@@ -1263,7 +1362,7 @@ fn resolve_matrix_operand(
         return materialize_transposed_constant(ctx, ins, arg, node_name);
     }
     let value = resolve_operand(ctx, ins, scopes, arg, node_name)?;
-    if value_shape(ctx, value.get_type(ctx)).is_none_or(|shape| shape.len() != 2) {
+    if value_shape(ctx, value.get_type(ctx)).is_none_or(|shape| shape.rank() != 2) {
         return input_err_noloc!(FromOnnxGraphErr::NotAMatrix(
             arg.name.clone(),
             node_name.to_string()
@@ -1343,22 +1442,22 @@ fn gen_channel_param(
 ) -> Result<Value> {
     let input_shape = value_shape(ctx, input.get_type(ctx)).unwrap_or_default();
     let param_shape = value_shape(ctx, param.get_type(ctx)).unwrap_or_default();
-    if input_shape.len() < 2 || param_shape.len() != 1 {
+    if input_shape.rank() < 2 || param_shape.rank() != 1 {
         return input_err_noloc!(FromOnnxGraphErr::ChannelParamShape {
             node: node.name().to_string(),
             input: input.get_type(ctx).disp(ctx).to_string(),
             param: param.get_type(ctx).disp(ctx).to_string(),
         });
     }
-    if input_shape.len() == 2 {
+    if input_shape.rank() == 2 {
         // `[N, C]` broadcasts `[C]` along dimension 1.
         return Ok(param);
     }
     let element_type = TypedHandle::<RankedTensorType>::from_handle(param.get_type(ctx), ctx)?
         .deref(ctx)
         .element_type();
-    let mut shape = param_shape.clone();
-    shape.resize(input_shape.len() - 1, Dimension::Static(1));
+    let mut shape = vec![Dimension::Static(1); input_shape.rank() - 1];
+    shape[0] = param_shape[0].clone();
     let result_ty = RankedTensorType::get(ctx, element_type, shape);
     let dynamic_dims = if matches!(param_shape[0], Dimension::Dynamic) {
         vec![DimSizeProduct::of_dims(ctx, param, 0..1).gen_value(ctx, ins)]
@@ -1381,7 +1480,7 @@ fn refine_result_type(
     ctx: &Context,
     node: &Node,
     declared: TypeHandle,
-    inferred: Option<Vec<Dimension>>,
+    inferred: Option<Shape>,
 ) -> Result<TypeHandle> {
     let Ok(declared_tensor) = TypedHandle::<RankedTensorType>::from_handle(declared, ctx) else {
         return Ok(declared);
@@ -1390,25 +1489,18 @@ fn refine_result_type(
         let tensor = declared_tensor.deref(ctx);
         (tensor.element_type(), tensor.shape().clone())
     };
-    let Some(inferred) = inferred.filter(|inferred| inferred.len() == declared_shape.len()) else {
+    let Some(inferred) = inferred.filter(|inferred| inferred.rank() == declared_shape.rank())
+    else {
         return Ok(declared);
     };
 
-    let shape = declared_shape
-        .iter()
-        .zip(&inferred)
-        .map(|(declared, inferred)| match (declared, inferred) {
-            (Dimension::Static(d), Dimension::Static(i)) if d != i => {
-                input_err_noloc!(FromOnnxGraphErr::ShapeConflict {
-                    node: node.name().to_string(),
-                    declared: declared.disp(ctx).to_string(),
-                    inferred: inferred.disp(ctx).to_string(),
-                })
-            }
-            (Dimension::Dynamic, inferred) => Ok(inferred.clone()),
-            (declared, _) => Ok(declared.clone()),
-        })
-        .collect::<Result<Vec<Dimension>>>()?;
+    let Some(shape) = declared_shape.merge(&inferred) else {
+        return input_err_noloc!(FromOnnxGraphErr::ShapeConflict {
+            node: node.name().to_string(),
+            declared: declared_shape,
+            inferred,
+        });
+    };
     Ok(RankedTensorType::get(ctx, element_type, shape).into())
 }
 

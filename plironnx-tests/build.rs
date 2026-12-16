@@ -54,7 +54,15 @@ fn main() {
         "maxpool2d_ceil_mode/maxpool2d_ceil_mode.onnx",
         "maxpool/maxpool1d_asymmetric_padding.onnx",
         "maxpool/maxpool2d_asymmetric_padding.onnx",
+        "avg_pool1d/avg_pool1d.onnx",
+        "avg_pool2d/avg_pool2d.onnx",
+        "avg_pool1d_ceil_mode/avg_pool1d_ceil_mode.onnx",
+        "avg_pool2d_ceil_mode/avg_pool2d_ceil_mode.onnx",
+        "avg_pool/avg_pool1d_asymmetric_padding.onnx",
+        "avg_pool/avg_pool2d_asymmetric_padding.onnx",
+        "concat/concat.onnx",
         "../../../examples/onnx-inference/src/model/mnist.onnx",
+        "../../../examples/image-classification-web/src/model/squeezenet1_opset16.onnx",
     ]
     .map(|model| common::onnx_tests_dir().join(model));
     let local_models = [
@@ -64,6 +72,7 @@ fn main() {
         "mlp/mlp_softmax_dynamic_batch.onnx",
         "reshape/reshape_dynamic.onnx",
         "softmax/softmax_middle_axis.onnx",
+        "avg_pool/avg_pool2d_ceil_include_pad.onnx",
     ]
     .map(|model| common::local_models_dir().join(model));
 

@@ -14,7 +14,10 @@ use pliron::{
 };
 use pliron_common_dialects::index::ops::{IndexConstantOp, IndexDivUOp, IndexMulOp};
 use pliron_tensor::{
-    memref::type_interfaces::{Dimension, ShapedType},
+    memref::{
+        ops::SliceParam,
+        type_interfaces::{Dimension, Shape, ShapedType},
+    },
     tensor::{ops::DimOp as TensorDimOp, types::RankedTensorType},
 };
 
@@ -27,7 +30,7 @@ fn gcd(mut a: usize, mut b: usize) -> usize {
 }
 
 /// Shape of the ranked `tensor`.
-fn tensor_shape(ctx: &Context, tensor: Value) -> Vec<Dimension> {
+fn tensor_shape(ctx: &Context, tensor: Value) -> Shape {
     TypedHandle::<RankedTensorType>::from_handle(tensor.get_type(ctx), ctx)
         .expect("a dimension size query needs a ranked tensor")
         .deref(ctx)
@@ -62,6 +65,22 @@ pub fn gen_dim_size(ctx: &mut Context, ins: &mut dyn Inserter, tensor: Value, di
             op.get_result(ctx)
         }
     }
+}
+
+/// Generate code for the size of each dimension of the ranked `tensor`, as [SliceParam]s.
+pub fn gen_slice_sizes(
+    ctx: &mut Context,
+    ins: &mut dyn Inserter,
+    tensor: Value,
+) -> Vec<SliceParam> {
+    tensor_shape(ctx, tensor)
+        .iter()
+        .enumerate()
+        .map(|(dim, size)| match size {
+            Dimension::Static(size) => SliceParam::Static(*size),
+            Dimension::Dynamic => SliceParam::Dynamic(gen_dim_size(ctx, ins, tensor, dim)),
+        })
+        .collect()
 }
 
 /// Generate code for the dimension size of a broadcast result and return its value.
@@ -122,7 +141,7 @@ pub fn gen_broadcast_dynamic_dim_sizes(
 ) -> Vec<Value> {
     let opd_ranks = opds
         .iter()
-        .map(|opd| tensor_shape(ctx, *opd).len())
+        .map(|opd| tensor_shape(ctx, *opd).rank())
         .collect::<Vec<_>>();
     let result_rank = result_shape.len();
     result_shape

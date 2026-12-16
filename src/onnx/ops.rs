@@ -10,9 +10,9 @@ use pliron::{
         attr_interfaces::TypedAttrInterface,
         attributes::BoolAttr,
         op_interfaces::{
-            AtLeastNOpdsInterface, IsTerminatorInterface, NOpdsInterface, NResultsInterface,
-            OneOpdInterface, OneResultInterface, OperandNOfType, ResultNImplsTy, ResultNOfType,
-            SameOperandsAndResultType, SameOperandsType, SameResultsType,
+            AllOperandsOfType, AtLeastNOpdsInterface, IsTerminatorInterface, NOpdsInterface,
+            NResultsInterface, OneOpdInterface, OneResultInterface, OperandNOfType, ResultNImplsTy,
+            ResultNOfType, SameOperandsAndResultType, SameOperandsType, SameResultsType,
         },
         type_interfaces::FloatTypeInterface,
     },
@@ -35,7 +35,7 @@ use pliron_tensor::{
         op_interfaces::{
             DynamicDimensionOperandsOp, ReshapeOpInterface, TransposeOpInterface, reduced_shape,
         },
-        type_interfaces::{Dimension, MultiDimensionalType, ShapedType},
+        type_interfaces::{Dimension, MultiDimensionalType, Shape, ShapedType},
     },
     tensor::{
         attributes::{CastSignednessAttr, ConvParamsAttr, PoolParamsAttr, WindowParamsAttr},
@@ -435,8 +435,10 @@ pub enum ReduceOpVerifyErr {
     InvalidDims { dims: Vec<usize>, rank: usize },
     #[error("The input and the result element types are different: {input} and {result}")]
     ElementTypeMismatch { input: String, result: String },
-    #[error("The reduction gives the result shape {expected}, but the result has the shape {got}")]
-    ResultShapeMismatch { expected: String, got: String },
+    #[error(
+        "The reduction gives the result shape <{expected}>, but the result has the shape <{got}>"
+    )]
+    ResultShapeMismatch { expected: Shape, got: Shape },
 }
 
 /// Compute the result shape when `input_shape` is reduced over `reduced_dims`.
@@ -447,7 +449,7 @@ pub fn onnx_reduced_shape(
     input_shape: &[Dimension],
     reduced_dims: &[usize],
     keepdims: bool,
-) -> Vec<Dimension> {
+) -> Shape {
     if keepdims {
         return reduced_shape(input_shape, reduced_dims);
     }
@@ -552,12 +554,12 @@ pub trait ReduceOpInterface:
         }
 
         let expected = onnx_reduced_shape(input_ty.shape(), reduced_dims, keepdims);
-        if !shapes_may_match(&expected, result_ty.shape()) {
+        if !expected.is_compatible(result_ty.shape()) {
             return verify_err!(
                 loc,
                 ReduceOpVerifyErr::ResultShapeMismatch {
-                    expected: disp_shape(ctx, &expected),
-                    got: disp_shape(ctx, result_ty.shape()),
+                    expected,
+                    got: result_ty.shape().clone(),
                 }
             );
         }
@@ -697,12 +699,12 @@ pub struct MatMulOp;
 pub enum MatMulOpVerifyErr {
     #[error("The operands of onnx.matmul must have rank 1 or more")]
     ScalarOperand,
-    #[error("onnx.matmul cannot multiply the shapes {lhs} and {rhs}")]
-    IncompatibleShapes { lhs: String, rhs: String },
+    #[error("onnx.matmul cannot multiply the shapes <{lhs}> and <{rhs}>")]
+    IncompatibleShapes { lhs: Shape, rhs: Shape },
     #[error(
-        "The operands of onnx.matmul give the result shape {expected}, but the result has the shape {got}"
+        "The operands of onnx.matmul give the result shape <{expected}>, but the result has the shape <{got}>"
     )]
-    ResultShapeMismatch { expected: String, got: String },
+    ResultShapeMismatch { expected: Shape, got: Shape },
     #[error(
         "The operand and result element types of onnx.matmul are different: {lhs}, {rhs} and {result}"
     )]
@@ -753,18 +755,18 @@ impl Verify for MatMulOp {
                 verify_error!(
                     loc.clone(),
                     MatMulOpVerifyErr::IncompatibleShapes {
-                        lhs: disp_shape(ctx, lhs_ty.shape()),
-                        rhs: disp_shape(ctx, rhs_ty.shape()),
+                        lhs: lhs_ty.shape().clone(),
+                        rhs: rhs_ty.shape().clone(),
                     }
                 )
             })?
             .result;
-        if !shapes_may_match(&expected, result_ty.shape()) {
+        if !expected.is_compatible(result_ty.shape()) {
             return verify_err!(
                 loc,
                 MatMulOpVerifyErr::ResultShapeMismatch {
-                    expected: disp_shape(ctx, &expected),
-                    got: disp_shape(ctx, result_ty.shape()),
+                    expected,
+                    got: result_ty.shape().clone(),
                 }
             );
         }
@@ -792,18 +794,18 @@ impl Verify for MatMulOp {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MatMulShapes {
     /// The `lhs` shape after the promotion of a vector to a `[1, K]` matrix.
-    pub lhs_matrix: Vec<Dimension>,
+    pub lhs_matrix: Shape,
     /// The `rhs` shape after the promotion of a vector to a `[K, 1]` matrix.
-    pub rhs_matrix: Vec<Dimension>,
+    pub rhs_matrix: Shape,
     /// The `lhs` matrix shape with the broadcast batch dimensions.
-    pub lhs_batched: Vec<Dimension>,
+    pub lhs_batched: Shape,
     /// The `rhs` matrix shape with the broadcast batch dimensions.
-    pub rhs_batched: Vec<Dimension>,
+    pub rhs_batched: Shape,
     /// The shape of the matrix product of `lhs_batched` and `rhs_batched`, `[..., M, N]`.
     /// [`Self::result`] removes `M` if `lhs` is a vector, and `N` if `rhs` is a vector.
-    pub result_batched: Vec<Dimension>,
+    pub result_batched: Shape,
     /// The ONNX result shape.
-    pub result: Vec<Dimension>,
+    pub result: Shape,
 }
 
 /// Compute [MatMulShapes] of `lhs x rhs` for compatible shapes.
@@ -813,39 +815,36 @@ pub fn matmul_shapes(lhs: &[Dimension], rhs: &[Dimension]) -> Option<MatMulShape
         return None;
     }
     // Promote a vector `lhs` to a `[1, K]` matrix and a vector `rhs` to a `[K, 1]` matrix.
-    let lhs_matrix = if lhs.len() == 1 {
+    let lhs_matrix = Shape::from(if lhs.len() == 1 {
         vec![Dimension::Static(1), lhs[0].clone()]
     } else {
         lhs.to_vec()
-    };
-    let rhs_matrix = if rhs.len() == 1 {
+    });
+    let rhs_matrix = Shape::from(if rhs.len() == 1 {
         vec![rhs[0].clone(), Dimension::Static(1)]
     } else {
         rhs.to_vec()
-    };
-    let (lhs_batch, lhs_mk) = lhs_matrix.split_at(lhs_matrix.len() - 2);
-    let (rhs_batch, rhs_kn) = rhs_matrix.split_at(rhs_matrix.len() - 2);
+    });
+    let (lhs_batch, lhs_mk) = lhs_matrix.split_at(lhs_matrix.rank() - 2);
+    let (rhs_batch, rhs_kn) = rhs_matrix.split_at(rhs_matrix.rank() - 2);
     let (m, lhs_k) = (lhs_mk[0].clone(), lhs_mk[1].clone());
     let (rhs_k, n) = (rhs_kn[0].clone(), rhs_kn[1].clone());
     // The sizes of the two `K` dimensions must not conflict.
-    if matches!((&lhs_k, &rhs_k), (Dimension::Static(l), Dimension::Static(r)) if l != r) {
+    if !lhs_k.is_compatible(&rhs_k) {
         return None;
     }
     let batch = broadcast_shapes(lhs_batch, rhs_batch)?;
-    let batched = |rows: &Dimension, cols: &Dimension| {
-        let mut shape = batch.clone();
-        shape.extend([rows.clone(), cols.clone()]);
-        shape
+    let batched = |rows: &Dimension, cols: &Dimension| -> Shape {
+        batch.iter().chain([rows, cols]).cloned().collect()
     };
 
     // Add `M` only if `lhs` is not a vector, and `N` only if `rhs` is not a vector.
-    let mut result = batch.clone();
-    if lhs.len() != 1 {
-        result.push(m.clone());
-    }
-    if rhs.len() != 1 {
-        result.push(n.clone());
-    }
+    let result = batch
+        .iter()
+        .chain((lhs.len() != 1).then_some(&m))
+        .chain((rhs.len() != 1).then_some(&n))
+        .cloned()
+        .collect();
     Some(MatMulShapes {
         lhs_batched: batched(&m, &lhs_k),
         rhs_batched: batched(&rhs_k, &n),
@@ -854,15 +853,6 @@ pub fn matmul_shapes(lhs: &[Dimension], rhs: &[Dimension]) -> Option<MatMulShape
         rhs_matrix,
         result,
     })
-}
-
-/// Do `lhs` and `rhs` have the same rank without conflicting static dimension sizes?
-fn shapes_may_match(lhs: &[Dimension], rhs: &[Dimension]) -> bool {
-    lhs.len() == rhs.len()
-        && lhs
-            .iter()
-            .zip(rhs)
-            .all(|(l, r)| !matches!((l, r), (Dimension::Static(l), Dimension::Static(r)) if l != r))
 }
 
 /// Shape-preserving element-type cast. The result type encodes ONNX `to`.
@@ -1045,6 +1035,152 @@ impl TransposeOp {
     }
 }
 
+/// A dimension concatenated by [ConcatOp].
+#[pliron_attr(name = "onnx.concat_dim", format = "$0", verifier = "succ")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub struct ConcatDimAttr(pub usize);
+
+#[derive(Debug, thiserror::Error)]
+pub enum ConcatOpVerifyErr {
+    #[error("onnx.concat must have a concatenated dimension")]
+    MissingDim,
+    #[error("onnx.concat operands and result must have the same element type")]
+    ElementTypeMismatch,
+    #[error("onnx.concat cannot concatenate the shapes {shapes:?} along dimension {concat_dim}")]
+    InvalidShapes {
+        shapes: Vec<String>,
+        concat_dim: usize,
+    },
+    #[error(
+        "onnx.concat gives the result shape <{expected}>, but the result has the shape <{got}>"
+    )]
+    ResultShapeMismatch { expected: Shape, got: Shape },
+}
+
+/// Concatenation of one or more tensors along `concat_dim`,
+/// as defined by ONNX `Concat`.
+///
+/// ### Operand(s):
+///
+/// | operand | description |
+/// |-----|-------|
+/// | `inputs` | Ranked tensors of equal shapes, except for `concat_dim`. |
+///
+/// ### Result(s):
+///
+/// | result | description |
+/// |-----|-------|
+/// | `result` | The concatenated tensor with [concat_shape]. |
+#[pliron_op(
+    name = "onnx.concat",
+    format = "operands(CharSpace(`,`)) ` dim ` attr($onnx_concat_dim, $ConcatDimAttr) ` : ` type($0)",
+    interfaces = [
+        AtLeastNOpdsInterface<1>,
+        AllOperandsOfType<RankedTensorType>,
+        OneResultInterface,
+        ResultNOfType<0, RankedTensorType>,
+    ],
+    attributes = (onnx_concat_dim: ConcatDimAttr),
+)]
+pub struct ConcatOp;
+
+impl ConcatOp {
+    /// Create a new [ConcatOp].
+    pub fn new(
+        ctx: &mut Context,
+        inputs: Vec<Value>,
+        concat_dim: usize,
+        result_type: TypedHandle<RankedTensorType>,
+    ) -> Self {
+        let op = Operation::new_op::<Self>(ctx, vec![result_type.into()], inputs, vec![], 0);
+        op.set_attr_onnx_concat_dim(ctx, ConcatDimAttr(concat_dim));
+        op
+    }
+
+    /// Get the tensors being concatenated.
+    pub fn inputs(&self, ctx: &Context) -> Vec<Value> {
+        self.get_operation().deref(ctx).operands().collect()
+    }
+
+    /// Get the concatenated dimension.
+    pub fn concat_dim(&self, ctx: &Context) -> usize {
+        self.get_attr_onnx_concat_dim(ctx)
+            .expect("onnx.concat must have a concatenated dimension")
+            .0
+    }
+}
+
+impl Verify for ConcatOp {
+    fn verify(&self, ctx: &Context) -> Result<()> {
+        let loc = self.loc(ctx);
+        let Some(ConcatDimAttr(concat_dim)) = self.get_attr_onnx_concat_dim(ctx).map(|dim| *dim)
+        else {
+            return verify_err!(loc, ConcatOpVerifyErr::MissingDim);
+        };
+        let result_ty = self.result_type(ctx);
+        let input_tys: Vec<_> = self
+            .inputs(ctx)
+            .iter()
+            .map(|input| input.get_type(ctx))
+            .collect();
+        if input_tys
+            .iter()
+            .any(|ty| value_element_type(ctx, *ty) != value_element_type(ctx, result_ty))
+        {
+            return verify_err!(loc, ConcatOpVerifyErr::ElementTypeMismatch);
+        }
+        let shapes: Vec<_> = input_tys
+            .iter()
+            .map(|ty| value_shape(ctx, *ty).expect("onnx.concat operands must be ranked"))
+            .collect();
+        let Some(expected) = concat_shape(&shapes, concat_dim) else {
+            let shapes = shapes.iter().map(Shape::to_string).collect();
+            return verify_err!(loc, ConcatOpVerifyErr::InvalidShapes { shapes, concat_dim });
+        };
+        let result = value_shape(ctx, result_ty).expect("onnx.concat result must be ranked");
+        if !expected.is_compatible(&result) {
+            return verify_err!(
+                loc,
+                ConcatOpVerifyErr::ResultShapeMismatch {
+                    expected,
+                    got: result,
+                }
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Compute the shape of the concatenation of tensors with `shapes` along `concat_dim`.
+///
+/// - `concat_dim` sizes are summed (or left [Dimension::Dynamic]).
+/// - Non-`concat_dim` sizes are [Dimension::merge]d.
+///
+/// Returns `None` on unequal ranks or [incompatible](Dimension::is_compatible)
+/// non-`concat_dim` dimensions.
+pub fn concat_shape(shapes: &[Shape], concat_dim: usize) -> Option<Shape> {
+    let (first, rest) = shapes.split_first()?;
+    if concat_dim >= first.rank() {
+        return None;
+    }
+    let mut result = first.clone();
+    for shape in rest {
+        if shape.rank() != result.rank() {
+            return None;
+        }
+        for (dim, (result, size)) in result.iter_mut().zip(shape).enumerate() {
+            *result = if dim != concat_dim {
+                result.merge(size)?
+            } else if let (Dimension::Static(r), Dimension::Static(s)) = (&*result, size) {
+                Dimension::Static(r + s)
+            } else {
+                Dimension::Dynamic
+            };
+        }
+    }
+    Some(result)
+}
+
 /// Spatial dimension padding for [WindowOpInterface] inputs.
 #[pliron_attr(
     name = "onnx.pads",
@@ -1113,8 +1249,8 @@ pub enum WindowOpVerifyErr {
     DimMismatch {
         op: String,
         what: String,
-        got: usize,
-        expected: usize,
+        got: Dimension,
+        expected: Dimension,
     },
     #[error("{op}: {channels} output channels cannot be split into {group} groups")]
     ChannelsNotDivisible {
@@ -1222,7 +1358,7 @@ pub trait WindowOpInterface: OneResultInterface + OperandNOfType<0, RankedTensor
                 }
             );
         };
-        if input_shape.len() < 3 {
+        if input_shape.rank() < 3 {
             return verify_err!(
                 loc,
                 WindowOpVerifyErr::RankTooSmall {
@@ -1232,14 +1368,14 @@ pub trait WindowOpInterface: OneResultInterface + OperandNOfType<0, RankedTensor
                 }
             );
         }
-        if result_shape.len() != input_shape.len() {
+        if result_shape.rank() != input_shape.rank() {
             return verify_err!(
                 loc,
                 WindowOpVerifyErr::RankMismatch {
                     op: op_name,
                     operand: "result",
-                    rank: result_shape.len(),
-                    input_rank: input_shape.len(),
+                    rank: result_shape.rank(),
+                    input_rank: input_shape.rank(),
                 }
             );
         }
@@ -1271,7 +1407,7 @@ pub trait WindowOpInterface: OneResultInterface + OperandNOfType<0, RankedTensor
         };
         op.verify_window_shape(ctx)?;
         let window_shape = op.window_shape(ctx);
-        let spatial_rank = input_shape.len() - 2;
+        let spatial_rank = input_shape.rank() - 2;
         let lengths = [
             ("strides", params.strides.len(), params.strides.contains(&0)),
             (
@@ -1305,17 +1441,15 @@ pub trait WindowOpInterface: OneResultInterface + OperandNOfType<0, RankedTensor
         }
 
         // The batch dimension.
-        if let (Dimension::Static(got), Dimension::Static(expected)) =
-            (&result_shape[0], &input_shape[0])
-            && got != expected
-        {
+        let (got, expected) = (&result_shape[0], &input_shape[0]);
+        if !got.is_compatible(expected) {
             return verify_err!(
                 loc,
                 WindowOpVerifyErr::DimMismatch {
                     op: op_name,
                     what: "result dimension 0".to_string(),
-                    got: *got,
-                    expected: *expected,
+                    got: got.clone(),
+                    expected: expected.clone(),
                 }
             );
         }
@@ -1335,20 +1469,110 @@ pub trait WindowOpInterface: OneResultInterface + OperandNOfType<0, RankedTensor
                 .unwrap_or_default();
             return verify_err!(loc, WindowOpVerifyErr::WindowTooLarge { op: op_name, dim });
         };
-        for (dim, sizes) in result_shape[2..].iter().zip(&expected).enumerate() {
-            if let (Dimension::Static(got), Dimension::Static(expected)) = sizes
-                && got != expected
-            {
+        for (dim, (got, expected)) in result_shape[2..].iter().zip(&expected).enumerate() {
+            if !got.is_compatible(expected) {
                 return verify_err!(
                     loc,
                     WindowOpVerifyErr::DimMismatch {
                         op: op_name,
                         what: format!("result dimension {}", dim + 2),
-                        got: *got,
-                        expected: *expected,
+                        got: got.clone(),
+                        expected: expected.clone(),
                     }
                 );
             }
+        }
+        Ok(())
+    }
+}
+
+dict_key!(
+    /// Attribute key for the [PoolParamsAttr] of a [PoolOpInterface] op.
+    ATTR_KEY_POOL_PARAMS,
+    "onnx_pool_params"
+);
+
+/// [Window ops](WindowOpInterface) that pool each channel of the input separately.
+///
+/// - `input` shape: `[N, C, x...]`.
+/// - result shape: `[N, C, y...]`.
+///
+/// ### Attribute(s):
+/// | Name | Static Name Identifier | Type |
+/// |------|------------------------| -----|
+/// | onnx_pool_params | [ATTR_KEY_POOL_PARAMS] | [PoolParamsAttr] |
+#[op_interface]
+pub trait PoolOpInterface: WindowOpInterface {
+    /// Get the pooling parameters.
+    fn pool_params(&self, ctx: &Context) -> PoolParamsAttr {
+        self.get_operation()
+            .deref(ctx)
+            .attributes
+            .get::<PoolParamsAttr>(&ATTR_KEY_POOL_PARAMS)
+            .expect("A pooling op must have pooling parameters")
+            .clone()
+    }
+
+    /// Set the pooling parameters.
+    fn set_pool_params(&self, ctx: &Context, params: PoolParamsAttr) {
+        self.get_operation()
+            .deref_mut(ctx)
+            .attributes
+            .set(ATTR_KEY_POOL_PARAMS.clone(), params);
+    }
+
+    /// [WindowOpInterface::window_shape] of a pooling op.
+    fn pool_window_shape(&self, ctx: &Context) -> Vec<Dimension> {
+        self.pool_params(ctx)
+            .window
+            .into_iter()
+            .map(Dimension::Static)
+            .collect()
+    }
+
+    /// [WindowOpInterface::verify_window_shape] of a pooling op.
+    fn verify_pool_params(&self, ctx: &Context) -> Result<()> {
+        let op_ref = self.get_operation().deref(ctx);
+        if op_ref
+            .attributes
+            .get::<PoolParamsAttr>(&ATTR_KEY_POOL_PARAMS)
+            .is_none()
+        {
+            return verify_err!(
+                self.loc(ctx),
+                WindowOpVerifyErr::MissingAttr {
+                    op: self.get_opid().to_string(),
+                    attr: "pooling parameters",
+                }
+            );
+        }
+        Ok(())
+    }
+
+    // Check that the number of channels is preserved.
+    fn verify(op: &dyn Op, ctx: &Context) -> Result<()>
+    where
+        Self: Sized,
+    {
+        let loc = op.loc(ctx);
+        let op_name = op.get_opid().to_string();
+        let op = op_cast::<dyn PoolOpInterface>(op)
+            .expect("Operation does not implement PoolOpInterface");
+        let input_shape = value_shape(ctx, op.input(ctx).get_type(ctx))
+            .expect("WindowOpInterface ensures a ranked input");
+        let result_shape = value_shape(ctx, op.result_type(ctx))
+            .expect("WindowOpInterface ensures a ranked result");
+        let (got, expected) = (&result_shape[1], &input_shape[1]);
+        if !got.is_compatible(expected) {
+            return verify_err!(
+                loc,
+                WindowOpVerifyErr::DimMismatch {
+                    op: op_name,
+                    what: "result dimension 1".to_string(),
+                    got: got.clone(),
+                    expected: expected.clone(),
+                }
+            );
         }
         Ok(())
     }
@@ -1385,8 +1609,9 @@ pub trait WindowOpInterface: OneResultInterface + OperandNOfType<0, RankedTensor
         OneOpdInterface,
         OneResultInterface,
         OperandNOfType<0, RankedTensorType>,
+        PoolOpInterface,
     ],
-    attributes = (onnx_pool_params: PoolParamsAttr),
+    verifier = "succ",
 )]
 pub struct MaxPoolOp;
 
@@ -1399,63 +1624,177 @@ impl MaxPoolOp {
         result_type: TypedHandle<RankedTensorType>,
     ) -> Self {
         let op = Operation::new_op::<Self>(ctx, vec![result_type.into()], vec![input], vec![], 0);
-        op.set_attr_onnx_pool_params(ctx, pool_params);
+        op.set_pool_params(ctx, pool_params);
         op.set_window(ctx, window_params, pads);
         op
-    }
-
-    /// Get the pooling parameters.
-    pub fn pool_params(&self, ctx: &Context) -> PoolParamsAttr {
-        self.get_attr_onnx_pool_params(ctx)
-            .expect("onnx.max_pool must have pooling parameters")
-            .clone()
     }
 }
 
 #[op_interface_impl]
 impl WindowOpInterface for MaxPoolOp {
     fn verify_window_shape(&self, ctx: &Context) -> Result<()> {
-        if self.get_attr_onnx_pool_params(ctx).is_none() {
-            return verify_err!(
-                self.loc(ctx),
-                WindowOpVerifyErr::MissingAttr {
-                    op: self.get_opid().to_string(),
-                    attr: "pooling parameters",
-                }
-            );
-        }
-        Ok(())
+        self.verify_pool_params(ctx)
     }
 
     fn window_shape(&self, ctx: &Context) -> Vec<Dimension> {
-        self.pool_params(ctx)
-            .window
-            .into_iter()
-            .map(Dimension::Static)
+        self.pool_window_shape(ctx)
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum AveragePoolOpVerifyErr {
+    #[error("onnx.average_pool needs a float element type, but found {0}")]
+    NotFloat(String),
+    #[error("onnx.average_pool must have counted pads")]
+    MissingCountedPads,
+    #[error("onnx.average_pool counted pads must be part of its pads")]
+    InvalidCountedPads,
+}
+
+/// Average pooling over the padded spatial dimensions of the input, as defined by ONNX
+/// `AveragePool`.
+///
+/// Each result element is computed as `sum / count`, where
+/// - `sum` is the sum of the input elements in its window.
+/// - `count` is the number of input elements and `counted_pads` elements in its window.
+///
+/// `pads` is the sum of:
+/// - The `pads` of the ONNX node.
+/// - Extra end padding, if the ONNX node sets `ceil_mode`.
+///   Because `ceil_mode` rounds the number of windows up,
+///   this extra padding is necessary to make the last window fit.
+///
+/// `counted_pads` is defined as:
+/// ```text
+///   If the ONNX node sets `count_include_pad`:
+///     `pads` of the ONNX node, without extra end padding.
+///   Else:
+///     all zeros.
+/// ```
+///
+/// Input and result shapes:
+/// - input: `[N, C, x...]`.
+/// - result: `[N, C, y...]`.
+///
+/// where:
+/// - `N`: batch size.
+/// - `C`: number of channels.
+/// - `x...`: sizes of one or more spatial dimensions.
+/// - `y[i]`: [window count](pliron_tensor::tensor::ops::window_count) of `x[i]`
+///   with its [padding](PadsAttr).
+///
+/// ### Operand(s):
+///
+/// | operand | description |
+/// |-----|-------|
+/// | `input` | A float tensor. |
+///
+/// ### Result(s):
+///
+/// | result | description |
+/// |-----|-------|
+/// | `result` | The average of each window. |
+#[pliron_op(
+    name = "onnx.average_pool",
+    format = "$0 ` ` attr($onnx_pool_params, $PoolParamsAttr) ` ` attr($onnx_window_params, $WindowParamsAttr) ` pads ` attr($onnx_pads, $PadsAttr) ` counted_pads ` attr($onnx_counted_pads, $PadsAttr) ` : ` type($0)",
+    interfaces = [
+        OneOpdInterface,
+        OneResultInterface,
+        OperandNOfType<0, RankedTensorType>,
+        PoolOpInterface,
+    ],
+    attributes = (onnx_counted_pads: PadsAttr),
+)]
+pub struct AveragePoolOp;
+
+impl AveragePoolOp {
+    /// Create a new [AveragePoolOp].
+    pub fn new(
+        ctx: &mut Context,
+        input: Value,
+        (pool_params, window_params, pads): (PoolParamsAttr, WindowParamsAttr, PadsAttr),
+        counted_pads: PadsAttr,
+        result_type: TypedHandle<RankedTensorType>,
+    ) -> Self {
+        let op = Operation::new_op::<Self>(ctx, vec![result_type.into()], vec![input], vec![], 0);
+        op.set_pool_params(ctx, pool_params);
+        op.set_attr_onnx_counted_pads(ctx, counted_pads);
+        op.set_window(ctx, window_params, pads);
+        op
+    }
+
+    /// For each spatial dimension, get the `count` of each window along that dimension.
+    ///
+    /// The `count` of a full window is the product of its counts along all spatial dimensions.
+    ///
+    /// Returns `None` if a count depends on a dynamic size.
+    pub fn window_element_counts(&self, ctx: &Context) -> Option<Vec<Vec<usize>>> {
+        let shape_of = |ty| value_shape(ctx, ty).expect("WindowOpInterface ensures ranked tensors");
+        let input_shape = shape_of(self.input(ctx).get_type(ctx));
+        let result_shape = shape_of(self.result_type(ctx));
+        let PoolParamsAttr { window } = self.pool_params(ctx);
+        let WindowParamsAttr { strides, dilations } = self.window_params(ctx);
+        let pads = self.pads(ctx);
+        let counted = self
+            .get_attr_onnx_counted_pads(ctx)
+            .expect("onnx.average_pool must have counted pads");
+        (0..window.len())
+            .map(|i| {
+                let Dimension::Static(num_windows) = result_shape[i + 2] else {
+                    return None;
+                };
+                if counted.begin[i] == pads.begin[i] && counted.end[i] == pads.end[i] {
+                    return Some(vec![window[i]; num_windows]);
+                }
+                let Dimension::Static(input_size) = input_shape[i + 2] else {
+                    return None;
+                };
+                // Positions in the padded input.
+                let counted_range =
+                    pads.begin[i] - counted.begin[i]..pads.begin[i] + input_size + counted.end[i];
+                let counts = (0..num_windows).map(|o| {
+                    (0..window[i])
+                        .filter(|t| counted_range.contains(&(o * strides[i] + t * dilations[i])))
+                        .count()
+                });
+                Some(counts.collect())
+            })
             .collect()
     }
 }
 
-impl Verify for MaxPoolOp {
+#[op_interface_impl]
+impl WindowOpInterface for AveragePoolOp {
+    fn verify_window_shape(&self, ctx: &Context) -> Result<()> {
+        self.verify_pool_params(ctx)
+    }
+
+    fn window_shape(&self, ctx: &Context) -> Vec<Dimension> {
+        self.pool_window_shape(ctx)
+    }
+}
+
+impl Verify for AveragePoolOp {
     fn verify(&self, ctx: &Context) -> Result<()> {
-        // The channels.
-        let input_shape = value_shape(ctx, self.input(ctx).get_type(ctx))
-            .expect("WindowOpInterface ensures a ranked input");
-        let result_shape = value_shape(ctx, self.result_type(ctx))
-            .expect("WindowOpInterface ensures a ranked result");
-        if let (Dimension::Static(got), Dimension::Static(expected)) =
-            (&result_shape[1], &input_shape[1])
-            && got != expected
-        {
+        let loc = self.loc(ctx);
+        let input_ty = self.input(ctx).get_type(ctx);
+        let is_float = value_element_type(ctx, input_ty)
+            .is_some_and(|ty| type_impls::<dyn FloatTypeInterface>(&*ty.deref(ctx)));
+        if !is_float {
             return verify_err!(
-                self.loc(ctx),
-                WindowOpVerifyErr::DimMismatch {
-                    op: self.get_opid().to_string(),
-                    what: "result dimension 1".to_string(),
-                    got: *got,
-                    expected: *expected,
-                }
+                loc,
+                AveragePoolOpVerifyErr::NotFloat(input_ty.disp(ctx).to_string())
             );
+        }
+        let Some(counted) = self.get_attr_onnx_counted_pads(ctx) else {
+            return verify_err!(loc, AveragePoolOpVerifyErr::MissingCountedPads);
+        };
+        let pads = self.pads(ctx);
+        let is_part = |counted: &[usize], pads: &[usize]| {
+            counted.len() == pads.len() && counted.iter().zip(pads).all(|(c, p)| c <= p)
+        };
+        if !is_part(&counted.begin, &pads.begin) || !is_part(&counted.end, &pads.end) {
+            return verify_err!(loc, AveragePoolOpVerifyErr::InvalidCountedPads);
         }
         Ok(())
     }
@@ -1527,20 +1866,13 @@ impl ConvOp {
     pub fn filter(&self, ctx: &Context) -> Value {
         self.get_operation().deref(ctx).get_operand(1)
     }
-
-    /// Get the convolution parameters.
-    pub fn conv_params(&self, ctx: &Context) -> ConvParamsAttr {
-        self.get_attr_onnx_conv_params(ctx)
-            .expect("onnx.conv must have convolution parameters")
-            .clone()
-    }
 }
 
 #[op_interface_impl]
 impl WindowOpInterface for ConvOp {
     fn verify_window_shape(&self, ctx: &Context) -> Result<()> {
-        let input_rank = value_shape(ctx, self.input(ctx).get_type(ctx)).map_or(0, |s| s.len());
-        let filter_rank = value_shape(ctx, self.filter(ctx).get_type(ctx)).map_or(0, |s| s.len());
+        let input_rank = value_shape(ctx, self.input(ctx).get_type(ctx)).map_or(0, |s| s.rank());
+        let filter_rank = value_shape(ctx, self.filter(ctx).get_type(ctx)).map_or(0, |s| s.rank());
         if filter_rank != input_rank {
             return verify_err!(
                 self.loc(ctx),
@@ -1587,27 +1919,24 @@ impl Verify for ConvOp {
         let input = value_shape(ctx, input_ty).expect("WindowOpInterface ensures a ranked input");
         let result = value_shape(ctx, self.result_type(ctx))
             .expect("WindowOpInterface ensures a ranked result");
-        let mismatch = |what: &str, got: &Dimension, expected: Option<usize>| match (got, expected)
-        {
-            (Dimension::Static(got), Some(expected)) if *got != expected => verify_err!(
-                loc.clone(),
-                WindowOpVerifyErr::DimMismatch {
-                    op: op.clone(),
-                    what: what.to_string(),
-                    got: *got,
-                    expected,
-                }
-            ),
-            _ => Ok(()),
+        let check_dim = |what: &str, got: &Dimension, expected: &Dimension| {
+            if !got.is_compatible(expected) {
+                return verify_err!(
+                    loc.clone(),
+                    WindowOpVerifyErr::DimMismatch {
+                        op: op.clone(),
+                        what: what.to_string(),
+                        got: got.clone(),
+                        expected: expected.clone(),
+                    }
+                );
+            }
+            Ok(())
         };
 
         // The output channels.
-        let channels = match filter[0] {
-            Dimension::Static(channels) => Some(channels),
-            Dimension::Dynamic => None,
-        };
-        mismatch("result dimension 1", &result[1], channels)?;
-        if let Some(channels) = channels
+        check_dim("result dimension 1", &result[1], &filter[0])?;
+        if let Dimension::Static(channels) = filter[0]
             && channels % params.group != 0
         {
             return verify_err!(
@@ -1621,10 +1950,10 @@ impl Verify for ConvOp {
         }
         // The input channels.
         let input_channels = match filter[1] {
-            Dimension::Static(group_channels) => Some(group_channels * params.group),
-            Dimension::Dynamic => None,
+            Dimension::Static(group_channels) => Dimension::Static(group_channels * params.group),
+            Dimension::Dynamic => Dimension::Dynamic,
         };
-        mismatch("input dimension 1", &input[1], input_channels)
+        check_dim("input dimension 1", &input[1], &input_channels)
     }
 }
 
@@ -1653,10 +1982,12 @@ impl ReturnOp {
 pub enum BroadcastableBinaryOpVerifyErr {
     #[error("{0} is not a valid operand or result type for a binary broadcast operation")]
     UnsupportedType(String),
-    #[error("The operand shapes {lhs} and {rhs} are not compatible")]
-    IncompatibleShapes { lhs: String, rhs: String },
-    #[error("The operands give the broadcast shape {expected}, but the result has the shape {got}")]
-    ResultShapeMismatch { expected: String, got: String },
+    #[error("The operand shapes <{lhs}> and <{rhs}> are not compatible")]
+    IncompatibleShapes { lhs: Shape, rhs: Shape },
+    #[error(
+        "The operands give the broadcast shape <{expected}>, but the result has the shape <{got}>"
+    )]
+    ResultShapeMismatch { expected: Shape, got: Shape },
     #[error("The operand and result element types are different: {lhs}, {rhs} and {result}")]
     ElementTypeMismatch {
         lhs: String,
@@ -1695,7 +2026,7 @@ pub trait BroadcastableBinaryOpInterface: NOpdsInterface<2> + OneResultInterface
         };
         let result_ty = op.result_type(ctx);
 
-        let shape_of = |ty: TypeHandle| -> Result<Vec<Dimension>> {
+        let shape_of = |ty: TypeHandle| -> Result<Shape> {
             value_shape(ctx, ty).ok_or_else(|| {
                 verify_error!(
                     loc.clone(),
@@ -1710,18 +2041,18 @@ pub trait BroadcastableBinaryOpInterface: NOpdsInterface<2> + OneResultInterface
             verify_error!(
                 loc.clone(),
                 BroadcastableBinaryOpVerifyErr::IncompatibleShapes {
-                    lhs: disp_shape(ctx, &lhs_shape),
-                    rhs: disp_shape(ctx, &rhs_shape),
+                    lhs: lhs_shape,
+                    rhs: rhs_shape,
                 }
             )
         })?;
 
-        if !shapes_may_match(&broadcast, &result_shape) {
+        if !broadcast.is_compatible(&result_shape) {
             return verify_err!(
                 loc,
                 BroadcastableBinaryOpVerifyErr::ResultShapeMismatch {
-                    expected: disp_shape(ctx, &broadcast),
-                    got: disp_shape(ctx, &result_shape),
+                    expected: broadcast,
+                    got: result_shape,
                 }
             );
         }
@@ -1743,15 +2074,4 @@ pub trait BroadcastableBinaryOpInterface: NOpdsInterface<2> + OneResultInterface
 
         Ok(())
     }
-}
-
-fn disp_shape(ctx: &Context, shape: &[Dimension]) -> String {
-    if shape.is_empty() {
-        return "<scalar>".to_string();
-    }
-    shape
-        .iter()
-        .map(|dim| dim.disp(ctx).to_string())
-        .collect::<Vec<_>>()
-        .join("x")
 }

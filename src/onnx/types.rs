@@ -17,7 +17,7 @@ use pliron::{
     r#type::{Type, TypeHandle, TypedHandle, type_impls},
 };
 use pliron_tensor::{
-    memref::type_interfaces::{Dimension, MultiDimensionalType, ShapedType},
+    memref::type_interfaces::{Dimension, MultiDimensionalType, Shape, ShapedType},
     tensor::types::RankedTensorType,
 };
 
@@ -73,13 +73,13 @@ pub fn is_arg_element_unsigned(ty: &ArgType) -> bool {
 }
 
 /// Converts an ONNX tensor shape to pliron dimensions.
-pub fn tensor_shape(ty: &TensorType) -> Vec<Dimension> {
+pub fn tensor_shape(ty: &TensorType) -> Shape {
     match &ty.static_shape {
         Some(dims) => dims
             .iter()
             .map(|dim| dim.map_or(Dimension::Dynamic, Dimension::Static))
             .collect(),
-        None => vec![Dimension::Dynamic; ty.rank],
+        None => vec![Dimension::Dynamic; ty.rank].into(),
     }
 }
 
@@ -112,12 +112,12 @@ pub fn is_scalar_type(ty: &dyn Type) -> bool {
 }
 
 /// Returns a value's broadcast shape, or `None` for unsupported types.
-pub fn value_shape(ctx: &Context, ty: TypeHandle) -> Option<Vec<Dimension>> {
+pub fn value_shape(ctx: &Context, ty: TypeHandle) -> Option<Shape> {
     let ty_ref = &*ty.deref(ctx);
     if let Some(tensor_ty) = ty_ref.downcast_ref::<RankedTensorType>() {
         Some(tensor_ty.shape().clone())
     } else if is_scalar_type(ty_ref) {
-        Some(vec![])
+        Some(Shape::default())
     } else {
         None
     }

@@ -29,7 +29,7 @@ mod conv2d_asymmetric_padding_model {
     ));
 }
 
-use burn::tensor::{Device, Int, Tensor, Tolerance};
+use burn::tensor::{Device, Tensor, Tolerance};
 
 mod common;
 #[path = "common/jit.rs"]
@@ -48,16 +48,6 @@ fn conv2d_ir() {
     );
 }
 
-/// Create a `shape`d tensor with `sin(i)` as the element at row-major position `i`.
-/// The upstream tests have all-ones inputs, making them less effective for tests.
-fn varied<const D: usize>(shape: [usize; D], device: &Device) -> Tensor<D> {
-    let num_elements = shape.iter().product::<usize>() as i64;
-    Tensor::<1, Int>::arange(0..num_elements, device)
-        .float()
-        .sin()
-        .reshape(shape)
-}
-
 /// Check that a convolution matches Burn.
 fn check_conv<const D: usize>(
     model_path: &str,
@@ -65,7 +55,7 @@ fn check_conv<const D: usize>(
     input_shape: [usize; D],
 ) {
     let device: Device = Default::default();
-    let input = varied(input_shape, &device);
+    let input = jit::varied(input_shape, &device);
     let expected = forward(input.clone());
     let output_shape: [usize; D] = expected.shape().dims();
     let actual = jit::run_single_f32(model_path, &input, output_shape);

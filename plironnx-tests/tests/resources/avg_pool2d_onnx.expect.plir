@@ -1,0 +1,18 @@
+builtin.module @onnx_module 
+{
+  ^block1v1():
+    builtin.func @model: builtin.function <(tensor.ranked <1x1x5x5 : builtin.fp32 >) -> (tensor.ranked <1x1x1x4 : builtin.fp32 >, tensor.ranked <1x1x3x6 : builtin.fp32 >, tensor.ranked <1x1x3x6 : builtin.fp32 >)> 
+    {
+      ^entry_block2v1(x_v0: tensor.ranked <1x1x5x5 : builtin.fp32 >) !0:
+        averagepool2d1_out1_v1 = onnx.average_pool x_v0 window [4, 2] strides [2, 1] dilations [1, 1] pads [0, 0] [0, 0] counted_pads [0, 0] [0, 0] : tensor.ranked <1x1x1x4 : builtin.fp32 > !1;
+        averagepool2d2_out1_v2 = onnx.average_pool x_v0 window [4, 2] strides [2, 1] dilations [1, 1] pads [2, 1] [2, 1] counted_pads [2, 1] [2, 1] : tensor.ranked <1x1x3x6 : builtin.fp32 > !2;
+        averagepool2d3_out1_v3 = onnx.average_pool x_v0 window [4, 2] strides [2, 1] dilations [1, 1] pads [2, 1] [2, 1] counted_pads [0, 0] [0, 0] : tensor.ranked <1x1x3x6 : builtin.fp32 > !3;
+        onnx.return averagepool2d1_out1_v1, averagepool2d2_out1_v2, averagepool2d3_out1_v3
+    }
+}
+
+outlined_attributes:
+!0 = [builtin_given_names = builtin.given_names [x]]
+!1 = [builtin_given_names = builtin.given_names [averagepool2d1_out1]]
+!2 = [builtin_given_names = builtin.given_names [averagepool2d2_out1]]
+!3 = [builtin_given_names = builtin.given_names [averagepool2d3_out1]]

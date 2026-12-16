@@ -8,7 +8,7 @@
 
 use std::path::Path;
 
-use burn::tensor::{Tensor, TensorData};
+use burn::tensor::{Device, Int, Tensor, TensorData};
 use pliron::{
     builtin::ops::ModuleOp, context::Context, irfmt::parsers::spaced, op::verify_op,
     operation::Operation, parsable::parse_from_str, result::ExpectOk,
@@ -21,6 +21,17 @@ use plironnx::onnx::{
 };
 
 use super::common;
+
+/// Create a `shape`d tensor with `sin(i)` as the element at row-major position `i`.
+///
+/// `sin(i)` provides element variation, ensuring that tests can detect reads of wrong elements.
+pub fn varied<const D: usize>(shape: [usize; D], device: &Device) -> Tensor<D> {
+    let num_elements = shape.iter().product::<usize>() as i64;
+    Tensor::<1, Int>::arange(0..num_elements, device)
+        .float()
+        .sin()
+        .reshape(shape)
+}
 
 /// A compiled test model. The packed entry point can be called more than once.
 pub struct CompiledModel {

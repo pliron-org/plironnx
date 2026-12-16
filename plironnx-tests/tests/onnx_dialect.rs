@@ -320,26 +320,29 @@ fn matmul_dynamic_batch() {
     }
 }
 
-/// Check that one compilation of broadcasts to a dynamic number of rows gives the
-/// elementwise results for several numbers of rows:
+/// Check that one compilation with a dynamic number of rows gives the expected results
+/// for several numbers of rows:
 /// - a scalar to splat to the rows
 /// - a row vector lhs to broadcast to the rows
 /// - a column with a dynamic number of rows to broadcast along the row
 /// - a sum along each row without `keepdims`, with a result to reshape
+/// - a concatenation along the dynamic dimension, and one along the static dimension
 #[test]
-fn broadcast_dynamic_rows() {
+fn dynamic_rows() {
     let ir = r#"
     builtin.module @onnx_module
     {
     ^block1():
-        builtin.func @model: builtin.function <(tensor.ranked <?x3 : builtin.fp32 >, builtin.fp32, tensor.ranked <3 : builtin.fp32 >, tensor.ranked <?x1 : builtin.fp32 >) -> (tensor.ranked <?x3 : builtin.fp32 >, tensor.ranked <?x3 : builtin.fp32 >, tensor.ranked <?x3 : builtin.fp32 >, tensor.ranked <? : builtin.fp32 >)>
+        builtin.func @model: builtin.function <(tensor.ranked <?x3 : builtin.fp32 >, builtin.fp32, tensor.ranked <3 : builtin.fp32 >, tensor.ranked <?x1 : builtin.fp32 >) -> (tensor.ranked <?x3 : builtin.fp32 >, tensor.ranked <?x3 : builtin.fp32 >, tensor.ranked <?x3 : builtin.fp32 >, tensor.ranked <? : builtin.fp32 >, tensor.ranked <?x3 : builtin.fp32 >, tensor.ranked <?x4 : builtin.fp32 >)>
         {
         ^entry(x: tensor.ranked <?x3 : builtin.fp32 >, s: builtin.fp32, row: tensor.ranked <3 : builtin.fp32 >, column: tensor.ranked <?x1 : builtin.fp32 >):
             shifted = onnx.add x, s : tensor.ranked <?x3 : builtin.fp32 >;
             difference = onnx.sub row, x : tensor.ranked <?x3 : builtin.fp32 >;
             scaled = onnx.mul x, column : tensor.ranked <?x3 : builtin.fp32 >;
             sums = onnx.reduce_sum x [1] keepdims=false : tensor.ranked <? : builtin.fp32 >;
-            onnx.return shifted, difference, scaled, sums
+            stacked = onnx.concat x, shifted, x dim 0 : tensor.ranked <?x3 : builtin.fp32 >;
+            widened = onnx.concat x, column dim 1 : tensor.ranked <?x4 : builtin.fp32 >;
+            onnx.return shifted, difference, scaled, sums, stacked, widened
         }
     }
     "#;
@@ -355,8 +358,8 @@ fn broadcast_dynamic_rows() {
         let x_descriptor = jit::build_input_descriptor::<f32>(&x_data);
         let row_descriptor = jit::build_input_descriptor::<f32>(&row_data);
         let column_descriptor = jit::build_input_descriptor::<f32>(&column_data);
-        let mut outputs = [2, 2, 2, 1].map(jit::build_empty_output_descriptor);
-        let [shifted, difference, scaled, sums] = &mut outputs;
+        let mut outputs = [2, 2, 2, 1, 2, 2].map(jit::build_empty_output_descriptor);
+        let [shifted, difference, scaled, sums, stacked, widened] = &mut outputs;
         compiled.call(
             &[
                 x_descriptor.as_ptr(),
@@ -369,6 +372,8 @@ fn broadcast_dynamic_rows() {
                 difference.as_mut_ptr(),
                 scaled.as_mut_ptr(),
                 sums.as_mut_ptr(),
+                stacked.as_mut_ptr(),
+                widened.as_mut_ptr(),
             ],
         );
 
@@ -381,6 +386,12 @@ fn broadcast_dynamic_rows() {
             .map(|(i, x)| x * column[i / 3])
             .collect();
         let expected_sums: Vec<f32> = x.chunks(3).map(|row| row.iter().sum()).collect();
+        let expected_stacked = [&x[..], &expected_shifted, &x].concat();
+        let expected_widened: Vec<f32> = x
+            .chunks(3)
+            .zip(&column)
+            .flat_map(|(row, c)| [row[0], row[1], row[2], *c])
+            .collect();
         assert_eq!(
             jit::read_output::<f32>(shifted, &[rows, 3]),
             expected_shifted
@@ -391,5 +402,15 @@ fn broadcast_dynamic_rows() {
         );
         assert_eq!(jit::read_output::<f32>(scaled, &[rows, 3]), expected_scaled);
         assert_eq!(jit::read_output::<f32>(sums, &[rows]), expected_sums);
+        assert_eq!(
+            jit::read_output::<f32>(stacked, &[3 * rows, 3]),
+            expected_stacked,
+            "stacked"
+        );
+        assert_eq!(
+            jit::read_output::<f32>(widened, &[rows, 4]),
+            expected_widened,
+            "widened"
+        );
     }
 }
