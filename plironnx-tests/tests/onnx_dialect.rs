@@ -163,6 +163,7 @@ builtin.module @onnx_module
 /// - Exp must give 0 for `-inf`, `inf` for `inf`, NaN for NaN and 1 for `-0.0`
 /// - Log must give NaN for `-inf`, `inf` for `inf`, NaN for NaN and `-inf` for `-0.0`
 /// - Sqrt must give NaN for `-inf`, `inf` for `inf`, NaN for NaN and `-0.0` for `-0.0`
+/// - Erf must give `-1` for `-inf`, `1` for `inf`, NaN for NaN and `-0.0` for `-0.0`
 /// - a maximum of signed integers must start from the lowest value, so that a row
 ///   of only negative values gives its largest value
 /// - a maximum of unsigned integers must start from 0 and compare unsigned values,
@@ -174,7 +175,7 @@ fn float_unary_and_reduce_special_values() {
         builtin.module @onnx_module
         {
         ^block1():
-            builtin.func @model: builtin.function <(tensor.ranked <4 : builtin.fp32 >, builtin.fp32, tensor.ranked <2x3 : builtin.integer i32>, tensor.ranked <2x3 : builtin.integer ui32>) -> (tensor.ranked <4 : builtin.fp32 >, builtin.fp32, tensor.ranked <4 : builtin.fp32 >, builtin.fp32, tensor.ranked <4 : builtin.fp32 >, tensor.ranked <2 : builtin.integer i32>, tensor.ranked <1x3 : builtin.integer i32>, tensor.ranked <2 : builtin.integer ui32>)>
+            builtin.func @model: builtin.function <(tensor.ranked <4 : builtin.fp32 >, builtin.fp32, tensor.ranked <2x3 : builtin.integer i32>, tensor.ranked <2x3 : builtin.integer ui32>) -> (tensor.ranked <4 : builtin.fp32 >, builtin.fp32, tensor.ranked <4 : builtin.fp32 >, builtin.fp32, tensor.ranked <4 : builtin.fp32 >, tensor.ranked <2 : builtin.integer i32>, tensor.ranked <1x3 : builtin.integer i32>, tensor.ranked <2 : builtin.integer ui32>, tensor.ranked <4 : builtin.fp32 >, builtin.fp32)>
             {
             ^entry(f: tensor.ranked <4 : builtin.fp32 >, s: builtin.fp32, i: tensor.ranked <2x3 : builtin.integer i32>, u: tensor.ranked <2x3 : builtin.integer ui32>):
                 ef = onnx.exp f : tensor.ranked <4 : builtin.fp32 >;
@@ -185,7 +186,9 @@ fn float_unary_and_reduce_special_values() {
                 mi = onnx.reduce_max i [1] keepdims=false : tensor.ranked <2 : builtin.integer i32>;
                 si = onnx.reduce_sum i [0] keepdims=true : tensor.ranked <1x3 : builtin.integer i32>;
                 mu = onnx.reduce_max u [1] keepdims=false : tensor.ranked <2 : builtin.integer ui32>;
-                onnx.return ef, es, lf, ls, qf, mi, si, mu
+                rf = onnx.erf f : tensor.ranked <4 : builtin.fp32 >;
+                rs = onnx.erf s : builtin.fp32;
+                onnx.return ef, es, lf, ls, qf, mi, si, mu, rf, rs
             }
         }
         "#;
@@ -208,6 +211,8 @@ fn float_unary_and_reduce_special_values() {
     let mut mi = jit::build_empty_output_descriptor(1);
     let mut si = jit::build_empty_output_descriptor(2);
     let mut mu = jit::build_empty_output_descriptor(1);
+    let mut rf = jit::build_empty_output_descriptor(1);
+    let mut rs = f32::NAN;
     jit::run_packed_ir(
         ir,
         &[
@@ -225,6 +230,8 @@ fn float_unary_and_reduce_special_values() {
             mi.as_mut_ptr(),
             si.as_mut_ptr(),
             mu.as_mut_ptr(),
+            rf.as_mut_ptr(),
+            (&raw mut rs).cast(),
         ],
     );
 
@@ -233,6 +240,7 @@ fn float_unary_and_reduce_special_values() {
         ("exp", &ef, [0.0, inf, nan, 1.0]),
         ("log", &lf, [nan, inf, nan, -inf]),
         ("sqrt", &qf, [nan, inf, nan, -0.0]),
+        ("erf", &rf, [-1.0, 1.0, nan, -0.0]),
     ];
     for (name, output, expected) in unary_cases {
         let actual = jit::read_output::<f32>(output, &[4]);
@@ -246,6 +254,8 @@ fn float_unary_and_reduce_special_values() {
     }
     assert_eq!(es, 1.0f32.exp());
     assert_eq!(ls.to_bits(), 0.0f32.to_bits());
+    // erf(1) to f32 precision.
+    assert!((rs - 0.842_700_8).abs() <= f32::EPSILON, "got {rs}");
     assert_eq!(jit::read_output::<i32>(&mi, &[2]), [4, -1]);
     assert_eq!(jit::read_output::<i32>(&si, &[1, 3]), [i32::MAX, 1, 0]);
     assert_eq!(jit::read_output::<u32>(&mu, &[2]), [7, u32::MAX]);
@@ -327,28 +337,35 @@ fn matmul_dynamic_batch() {
 /// - a column with a dynamic number of rows to broadcast along the row
 /// - a sum along each row without `keepdims`, with a result to reshape
 /// - a concatenation along the dynamic dimension, and one along the static dimension
+/// - a dynamic number of indices, some of them negative, into the rows and into the columns
 #[test]
 fn dynamic_rows() {
     let ir = r#"
     builtin.module @onnx_module
     {
     ^block1():
-        builtin.func @model: builtin.function <(tensor.ranked <?x3 : builtin.fp32 >, builtin.fp32, tensor.ranked <3 : builtin.fp32 >, tensor.ranked <?x1 : builtin.fp32 >) -> (tensor.ranked <?x3 : builtin.fp32 >, tensor.ranked <?x3 : builtin.fp32 >, tensor.ranked <?x3 : builtin.fp32 >, tensor.ranked <? : builtin.fp32 >, tensor.ranked <?x3 : builtin.fp32 >, tensor.ranked <?x4 : builtin.fp32 >)>
+        builtin.func @model: builtin.function <(tensor.ranked <?x3 : builtin.fp32 >, builtin.fp32, tensor.ranked <3 : builtin.fp32 >, tensor.ranked <?x1 : builtin.fp32 >, tensor.ranked <?x2 : builtin.integer i32>) -> (tensor.ranked <?x3 : builtin.fp32 >, tensor.ranked <?x3 : builtin.fp32 >, tensor.ranked <?x3 : builtin.fp32 >, tensor.ranked <? : builtin.fp32 >, tensor.ranked <?x3 : builtin.fp32 >, tensor.ranked <?x4 : builtin.fp32 >, tensor.ranked <?x2x3 : builtin.fp32 >, tensor.ranked <?x?x2 : builtin.fp32 >)>
         {
-        ^entry(x: tensor.ranked <?x3 : builtin.fp32 >, s: builtin.fp32, row: tensor.ranked <3 : builtin.fp32 >, column: tensor.ranked <?x1 : builtin.fp32 >):
+        ^entry(x: tensor.ranked <?x3 : builtin.fp32 >, s: builtin.fp32, row: tensor.ranked <3 : builtin.fp32 >, column: tensor.ranked <?x1 : builtin.fp32 >, i: tensor.ranked <?x2 : builtin.integer i32>):
             shifted = onnx.add x, s : tensor.ranked <?x3 : builtin.fp32 >;
             difference = onnx.sub row, x : tensor.ranked <?x3 : builtin.fp32 >;
             scaled = onnx.mul x, column : tensor.ranked <?x3 : builtin.fp32 >;
             sums = onnx.reduce_sum x [1] keepdims=false : tensor.ranked <? : builtin.fp32 >;
             stacked = onnx.concat x, shifted, x dim 0 : tensor.ranked <?x3 : builtin.fp32 >;
             widened = onnx.concat x, column dim 1 : tensor.ranked <?x4 : builtin.fp32 >;
-            onnx.return shifted, difference, scaled, sums, stacked, widened
+            picked_rows = onnx.gather x, i dim 0 : tensor.ranked <?x2x3 : builtin.fp32 >;
+            picked_columns = onnx.gather x, i dim 1 : tensor.ranked <?x?x2 : builtin.fp32 >;
+            onnx.return shifted, difference, scaled, sums, stacked, widened, picked_rows, picked_columns
         }
     }
     "#;
     let compiled = jit::compile_ir(ir);
     let s = 0.5f32;
     let row = [10.0f32, 20.0, 30.0];
+    // Negative indices must be relative to the end.
+    let indices = [0i32, -1, -1, 0, 0, 0];
+    let indices_data = TensorData::new(indices.to_vec(), [3, 2]);
+    let indices_descriptor = jit::build_input_descriptor::<i32>(&indices_data);
     for rows in [1, 4] {
         let x: Vec<f32> = (0..rows * 3).map(|i| i as f32 * 1.25).collect();
         let column: Vec<f32> = (0..rows).map(|i| i as f32 + 2.0).collect();
@@ -358,14 +375,24 @@ fn dynamic_rows() {
         let x_descriptor = jit::build_input_descriptor::<f32>(&x_data);
         let row_descriptor = jit::build_input_descriptor::<f32>(&row_data);
         let column_descriptor = jit::build_input_descriptor::<f32>(&column_data);
-        let mut outputs = [2, 2, 2, 1, 2, 2].map(jit::build_empty_output_descriptor);
-        let [shifted, difference, scaled, sums, stacked, widened] = &mut outputs;
+        let mut outputs = [2, 2, 2, 1, 2, 2, 3, 3].map(jit::build_empty_output_descriptor);
+        let [
+            shifted,
+            difference,
+            scaled,
+            sums,
+            stacked,
+            widened,
+            picked_rows,
+            picked_columns,
+        ] = &mut outputs;
         compiled.call(
             &[
                 x_descriptor.as_ptr(),
                 (&raw const s).cast(),
                 row_descriptor.as_ptr(),
                 column_descriptor.as_ptr(),
+                indices_descriptor.as_ptr(),
             ],
             &[
                 shifted.as_mut_ptr(),
@@ -374,6 +401,8 @@ fn dynamic_rows() {
                 sums.as_mut_ptr(),
                 stacked.as_mut_ptr(),
                 widened.as_mut_ptr(),
+                picked_rows.as_mut_ptr(),
+                picked_columns.as_mut_ptr(),
             ],
         );
 
@@ -411,6 +440,31 @@ fn dynamic_rows() {
             jit::read_output::<f32>(widened, &[rows, 4]),
             expected_widened,
             "widened"
+        );
+        let position = |index: i32, size: usize| {
+            if index < 0 {
+                size - index.unsigned_abs() as usize
+            } else {
+                index as usize
+            }
+        };
+        let expected_picked_rows: Vec<f32> = indices
+            .iter()
+            .flat_map(|index| x[position(*index, rows) * 3..][..3].iter().copied())
+            .collect();
+        let expected_picked_columns: Vec<f32> = x
+            .chunks(3)
+            .flat_map(|row| indices.map(|index| row[position(index, 3)]))
+            .collect();
+        assert_eq!(
+            jit::read_output::<f32>(picked_rows, &[3, 2, 3]),
+            expected_picked_rows,
+            "picked_rows"
+        );
+        assert_eq!(
+            jit::read_output::<f32>(picked_columns, &[rows, 3, 2]),
+            expected_picked_columns,
+            "picked_columns"
         );
     }
 }

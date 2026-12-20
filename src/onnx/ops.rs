@@ -15,6 +15,7 @@ use pliron::{
             ResultNOfType, SameOperandsAndResultType, SameOperandsType, SameResultsType,
         },
         type_interfaces::FloatTypeInterface,
+        types::IntegerType,
     },
     common_traits::Verify,
     context::Context,
@@ -412,6 +413,34 @@ pub struct LogOp;
     verifier = "succ",
 )]
 pub struct SqrtOp;
+
+/// Elementwise Gauss error function, as defined by ONNX `Erf`.
+///
+/// ### Operand(s):
+///
+/// | operand | description |
+/// |-----|-------|
+/// | `input` | Float type tensor or scalar. |
+///
+/// ### Result(s):
+///
+/// | result | description |
+/// |-----|-------|
+/// | `result` | `erf(x)` for each element `x` of `input`. |
+#[pliron_op(
+    name = "onnx.erf",
+    format = "$0 ` : ` type($0)",
+    interfaces = [
+        OneOpdInterface,
+        OneResultInterface,
+        SameOperandsType,
+        SameResultsType,
+        SameOperandsAndResultType,
+        FloatUnaryOpInterface,
+    ],
+    verifier = "succ",
+)]
+pub struct ErfOp;
 
 dict_key!(
     /// Attribute key for the [ReductionDimsAttr] of a [ReduceOpInterface] op.
@@ -1179,6 +1208,161 @@ pub fn concat_shape(shapes: &[Shape], concat_dim: usize) -> Option<Shape> {
         }
     }
     Some(result)
+}
+
+/// Data dimension indexed by a [GatherOp].
+#[pliron_attr(name = "onnx.gather_dim", format = "$0", verifier = "succ")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub struct GatherDimAttr(pub usize);
+
+#[derive(Debug, thiserror::Error)]
+pub enum GatherOpVerifyErr {
+    #[error("onnx.gather must have an indexed dimension")]
+    MissingDim,
+    #[error("onnx.gather indices must be signless i32 or i64 integers, but found {0}")]
+    InvalidIndices(String),
+    #[error("onnx.gather data and result must have the same element type")]
+    ElementTypeMismatch,
+    #[error("onnx.gather cannot index dimension {gather_dim} of data with the shape {data}")]
+    InvalidDim { data: Shape, gather_dim: usize },
+    #[error("onnx.gather gives the result shape {expected}, but the result has the shape {got}")]
+    ResultShapeMismatch { expected: Shape, got: Shape },
+}
+
+/// Slices of `data` selected by `indices` along `gather_dim`, as defined by ONNX `Gather`.
+///
+/// ```text
+/// result[i..., j..., k...] = data[i..., indices[j...], k...]
+/// ```
+///
+/// where `i...` are the indices of the dimensions before `gather_dim`,
+/// and `k...` are those of the dimensions after it.
+///
+/// A negative index is relative to the end of `gather_dim`.
+/// An index outside of `[-d, d - 1]`, where `d` is the size of `gather_dim`,
+/// is undefined behavior.
+///
+/// ### Operand(s):
+///
+/// | operand | description |
+/// |-----|-------|
+/// | `data` | Tensor with rank >= 1. |
+/// | `indices` | Ranked tensor or scalar of signless i32 or i64 integers. |
+///
+/// ### Result(s):
+///
+/// | result | description |
+/// |-----|-------|
+/// | `result` | The selected slices, with [gather_shape]. |
+#[pliron_op(
+    name = "onnx.gather",
+    format = "$0 `, ` $1 ` dim ` attr($onnx_gather_dim, $GatherDimAttr) ` : ` type($0)",
+    interfaces = [
+        NOpdsInterface<2>,
+        OneResultInterface,
+        OperandNOfType<0, RankedTensorType>,
+        ResultNOfType<0, RankedTensorType>,
+    ],
+    attributes = (onnx_gather_dim: GatherDimAttr),
+)]
+pub struct GatherOp;
+
+impl GatherOp {
+    /// Create a new [GatherOp].
+    pub fn new(
+        ctx: &mut Context,
+        data: Value,
+        indices: Value,
+        gather_dim: usize,
+        result_type: TypedHandle<RankedTensorType>,
+    ) -> Self {
+        let op = Operation::new_op::<Self>(
+            ctx,
+            vec![result_type.into()],
+            vec![data, indices],
+            vec![],
+            0,
+        );
+        op.set_attr_onnx_gather_dim(ctx, GatherDimAttr(gather_dim));
+        op
+    }
+
+    /// Get the tensor being indexed.
+    pub fn data(&self, ctx: &Context) -> Value {
+        self.get_operation().deref(ctx).get_operand(0)
+    }
+
+    /// Get the indices.
+    pub fn indices(&self, ctx: &Context) -> Value {
+        self.get_operation().deref(ctx).get_operand(1)
+    }
+
+    /// Get the indexed dimension of the data.
+    pub fn gather_dim(&self, ctx: &Context) -> usize {
+        self.get_attr_onnx_gather_dim(ctx)
+            .expect("onnx.gather must have an indexed dimension")
+            .0
+    }
+}
+
+impl Verify for GatherOp {
+    fn verify(&self, ctx: &Context) -> Result<()> {
+        let loc = self.loc(ctx);
+        let Some(GatherDimAttr(gather_dim)) = self.get_attr_onnx_gather_dim(ctx).map(|dim| *dim)
+        else {
+            return verify_err!(loc, GatherOpVerifyErr::MissingDim);
+        };
+        let indices_ty = self.indices(ctx).get_type(ctx);
+        let has_valid_indices = value_element_type(ctx, indices_ty).is_some_and(|ty| {
+            ty.deref(ctx)
+                .downcast_ref::<IntegerType>()
+                .is_some_and(|ty| ty.is_signless() && matches!(ty.width(), 32 | 64))
+        });
+        if !has_valid_indices {
+            return verify_err!(
+                loc,
+                GatherOpVerifyErr::InvalidIndices(indices_ty.disp(ctx).to_string())
+            );
+        }
+        let data_ty = self.data(ctx).get_type(ctx);
+        let result_ty = self.result_type(ctx);
+        if value_element_type(ctx, data_ty) != value_element_type(ctx, result_ty) {
+            return verify_err!(loc, GatherOpVerifyErr::ElementTypeMismatch);
+        }
+
+        let data = value_shape(ctx, data_ty).expect("onnx.gather data must be ranked");
+        let indices = value_shape(ctx, indices_ty).expect("the indices have an element type");
+        let Some(expected) = gather_shape(&data, &indices, gather_dim) else {
+            return verify_err!(loc, GatherOpVerifyErr::InvalidDim { data, gather_dim });
+        };
+        let got = value_shape(ctx, result_ty).expect("onnx.gather result must be ranked");
+        if !expected.is_compatible(&got) {
+            return verify_err!(
+                loc,
+                GatherOpVerifyErr::ResultShapeMismatch { expected, got }
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Compute the result shape of a [GatherOp]:
+/// `data_shape`'s `gather_dim` is replaced by `indices_shape`.
+///
+/// Returns `None` if `gather_dim` is invalid for `data_shape`.
+pub fn gather_shape(data_shape: &Shape, indices_shape: &Shape, gather_dim: usize) -> Option<Shape> {
+    if gather_dim >= data_shape.rank() {
+        return None;
+    }
+    let (outer, inner) = (&data_shape[..gather_dim], &data_shape[gather_dim + 1..]);
+    Some(
+        outer
+            .iter()
+            .chain(indices_shape)
+            .chain(inner)
+            .cloned()
+            .collect(),
+    )
 }
 
 /// Spatial dimension padding for [WindowOpInterface] inputs.

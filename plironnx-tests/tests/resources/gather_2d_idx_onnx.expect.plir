@@ -1,0 +1,14 @@
+builtin.module @onnx_module 
+{
+  ^block1v1():
+    builtin.func @model: builtin.function <(tensor.ranked <2x3 : builtin.fp32 >, tensor.ranked <2x2 : builtin.integer i64>) -> (tensor.ranked <2x2x3 : builtin.fp32 >)> 
+    {
+      ^entry_block2v1(input1_v0: tensor.ranked <2x3 : builtin.fp32 >, input2_v1: tensor.ranked <2x2 : builtin.integer i64>) !0:
+        gather1_out1_v2 = onnx.gather input1_v0, input2_v1 dim 0 : tensor.ranked <2x2x3 : builtin.fp32 > !1;
+        onnx.return gather1_out1_v2
+    }
+}
+
+outlined_attributes:
+!0 = [builtin_given_names = builtin.given_names [input1, input2]]
+!1 = [builtin_given_names = builtin.given_names [gather1_out1]]

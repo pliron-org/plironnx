@@ -1,7 +1,7 @@
 builtin.module @onnx_module 
 {
   ^block1v1():
-    builtin.func @model: builtin.function <(tensor.ranked <?x?x4x6 : builtin.fp32 >) -> (tensor.ranked <?x?x6 : builtin.fp32 >, tensor.ranked <?x24 : builtin.fp32 >, tensor.ranked <?x2x3 : builtin.fp32 >)> 
+    builtin.func @model: builtin.function <(tensor.ranked <?x?x4x6 : builtin.fp32 >) -> (tensor.ranked <?x?x6 : builtin.fp32 >, tensor.ranked <?x24 : builtin.fp32 >, tensor.ranked <?x2x3 : builtin.fp32 >, tensor.ranked <?x?x12x2 : builtin.fp32 >, tensor.ranked <?x?x4x6 : builtin.fp32 >, tensor.ranked <?x?x? : builtin.fp32 >, tensor.ranked <?x1x?x4x6x1 : builtin.fp32 >)> 
     {
       ^entry_block2v1(x_v0: tensor.ranked <?x?x4x6 : builtin.fp32 >) !0:
         v1 = index.constant <index.constant 0> : index.index ;
@@ -10,13 +10,13 @@ builtin.module @onnx_module
         v4 = tensor.dim x_v0, v3 : index.index ;
         v5 = index.constant <index.constant 4> : index.index ;
         v6 = index.mul v4, v5 : index.index ;
-        reshape1_out1_v22 = tensor.reshape x_v0, v2, v6 : tensor.ranked <?x?x6 : builtin.fp32 > !1;
+        reshape1_out1_v43 = tensor.reshape x_v0, v2, v6 : tensor.ranked <?x?x6 : builtin.fp32 > !1;
         v8 = index.constant <index.constant 0> : index.index ;
         v9 = tensor.dim x_v0, v8 : index.index ;
         v10 = index.constant <index.constant 1> : index.index ;
         v11 = tensor.dim x_v0, v10 : index.index ;
         v12 = index.mul v9, v11 : index.index ;
-        flatten1_out1_v23 = tensor.reshape x_v0, v12 : tensor.ranked <?x24 : builtin.fp32 > !2;
+        flatten1_out1_v44 = tensor.reshape x_v0, v12 : tensor.ranked <?x24 : builtin.fp32 > !2;
         v14 = index.constant <index.constant 0> : index.index ;
         v15 = tensor.dim x_v0, v14 : index.index ;
         v16 = index.constant <index.constant 1> : index.index ;
@@ -24,8 +24,29 @@ builtin.module @onnx_module
         v18 = index.mul v15, v17 : index.index ;
         v19 = index.constant <index.constant 4> : index.index ;
         v20 = index.mul v18, v19 : index.index ;
-        reshape2_out1_v24 = tensor.reshape x_v0, v20 : tensor.ranked <?x2x3 : builtin.fp32 > !3;
-        onnx.return reshape1_out1_v22, flatten1_out1_v23, reshape2_out1_v24
+        reshape2_out1_v45 = tensor.reshape x_v0, v20 : tensor.ranked <?x2x3 : builtin.fp32 > !3;
+        v22 = index.constant <index.constant 0> : index.index ;
+        v23 = tensor.dim x_v0, v22 : index.index ;
+        v24 = index.constant <index.constant 1> : index.index ;
+        v25 = tensor.dim x_v0, v24 : index.index ;
+        reshape3_out1_v46 = tensor.reshape x_v0, v23, v25 : tensor.ranked <?x?x12x2 : builtin.fp32 > !4;
+        v27 = index.constant <index.constant 0> : index.index ;
+        v28 = tensor.dim x_v0, v27 : index.index ;
+        v29 = index.constant <index.constant 1> : index.index ;
+        v30 = tensor.dim x_v0, v29 : index.index ;
+        reshape4_out1_v47 = tensor.reshape flatten1_out1_v44, v28, v30 : tensor.ranked <?x?x4x6 : builtin.fp32 > !5;
+        v32 = index.constant <index.constant 1> : index.index ;
+        v33 = tensor.dim x_v0, v32 : index.index ;
+        v34 = index.constant <index.constant 0> : index.index ;
+        v35 = tensor.dim x_v0, v34 : index.index ;
+        v36 = index.constant <index.constant 24> : index.index ;
+        reshape5_out1_v48 = tensor.reshape x_v0, v33, v35, v36 : tensor.ranked <?x?x? : builtin.fp32 > !6;
+        v38 = index.constant <index.constant 0> : index.index ;
+        v39 = tensor.dim x_v0, v38 : index.index ;
+        v40 = index.constant <index.constant 1> : index.index ;
+        v41 = tensor.dim x_v0, v40 : index.index ;
+        unsqueeze3_out1_v49 = tensor.reshape x_v0, v39, v41 : tensor.ranked <?x1x?x4x6x1 : builtin.fp32 > !7;
+        onnx.return reshape1_out1_v43, flatten1_out1_v44, reshape2_out1_v45, reshape3_out1_v46, reshape4_out1_v47, reshape5_out1_v48, unsqueeze3_out1_v49
     }
 }
 
@@ -34,3 +55,7 @@ outlined_attributes:
 !1 = [builtin_given_names = builtin.given_names [reshape1_out1]]
 !2 = [builtin_given_names = builtin.given_names [flatten1_out1]]
 !3 = [builtin_given_names = builtin.given_names [reshape2_out1]]
+!4 = [builtin_given_names = builtin.given_names [reshape3_out1]]
+!5 = [builtin_given_names = builtin.given_names [reshape4_out1]]
+!6 = [builtin_given_names = builtin.given_names [reshape5_out1]]
+!7 = [builtin_given_names = builtin.given_names [unsqueeze3_out1]]

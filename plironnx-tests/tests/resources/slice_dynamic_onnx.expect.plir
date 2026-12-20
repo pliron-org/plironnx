@@ -1,0 +1,39 @@
+builtin.module @onnx_module 
+{
+  ^block1v1():
+    builtin.func @model: builtin.function <(tensor.ranked <?x?x4 : builtin.fp32 >) -> (tensor.ranked <1x?x4 : builtin.fp32 >, tensor.ranked <?x?x4 : builtin.fp32 >, tensor.ranked <?x?x2 : builtin.fp32 >)> 
+    {
+      ^entry_block2v1(x_v0: tensor.ranked <?x?x4 : builtin.fp32 >) !0:
+        constant1_out1_v1 = onnx.constant <!outlined> : tensor.ranked <1x8x4 : builtin.fp32 > !1;
+        v2 = index.constant <index.constant 1> : index.index ;
+        v3 = tensor.dim x_v0, v2 : index.index ;
+        v4 = index.constant <index.constant 8> : index.index ;
+        v5 = index.minu v3, v4 : index.index ;
+        slice1_out1_v6 = tensor.extract_slice constant1_out1_v1 [0, 0, 0] [1, v5, 4] [1, 1, 1] : tensor.ranked <1x?x4 : builtin.fp32 > !2;
+        v7 = index.constant <index.constant 0> : index.index ;
+        v8 = tensor.dim x_v0, v7 : index.index ;
+        v9 = index.constant <index.constant 1> : index.index ;
+        v10 = tensor.dim x_v0, v9 : index.index ;
+        v11 = index.constant <index.constant 3> : index.index ;
+        v12 = index.minu v11, v10 : index.index ;
+        slice2_out1_v13 = tensor.extract_slice x_v0 [0, 0, 0] [v8, v12, 4] [1, 1, 1] : tensor.ranked <?x?x4 : builtin.fp32 > !3;
+        v14 = index.constant <index.constant 0> : index.index ;
+        v15 = tensor.dim x_v0, v14 : index.index ;
+        v16 = index.constant <index.constant 1> : index.index ;
+        v17 = tensor.dim x_v0, v16 : index.index ;
+        v18 = index.constant <index.constant 1> : index.index ;
+        v19 = index.add v17, v18 : index.index ;
+        v20 = index.constant <index.constant 2> : index.index ;
+        v21 = index.divu v19, v20 : index.index ;
+        slice3_out1_v22 = tensor.extract_slice x_v0 [0, 0, 1] [v15, v21, 2] [1, 2, 1] : tensor.ranked <?x?x2 : builtin.fp32 > !4;
+        onnx.return slice1_out1_v6, slice2_out1_v13, slice3_out1_v22
+    }
+}
+
+outlined_attributes:
+!0 = [builtin_given_names = builtin.given_names [x]]
+!1 = [onnx_constant_value = !5, builtin_given_names = builtin.given_names [constant1_out1]]
+!2 = [builtin_given_names = builtin.given_names [slice1_out1]]
+!3 = [builtin_given_names = builtin.given_names [slice2_out1]]
+!4 = [builtin_given_names = builtin.given_names [slice3_out1]]
+!5 = memref.dense_elements <tensor.ranked <1x8x4 : builtin.fp32 > = [0, 0.5, 1, 1.5, 2, 2.5, 3, 3.5, 4, 4.5, 5, 5.5, 6, 6.5, 7, 7.5, 8, 8.5, 9, 9.5, 10, 10.5, 11, 11.5, 12, 12.5, 13, 13.5, 14, 14.5, 15, 15.5]>

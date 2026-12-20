@@ -1,0 +1,26 @@
+builtin.module @onnx_module 
+{
+  ^block1v1():
+    builtin.func @model: builtin.function <(tensor.ranked <2x3 : builtin.fp32 >, tensor.ranked <2x2 : builtin.integer i64>) -> (tensor.ranked <2x2x3 : builtin.fp32 >)> 
+    {
+      ^entry_block2v1(input1_v0: tensor.ranked <2x3 : builtin.fp32 >, input2_v1: tensor.ranked <2x2 : builtin.integer i64>) !0:
+        v16 = builtin.constant <builtin.integer <2: i64>> : builtin.integer i64;
+        gather1_out1_v5 = tensor.generate  : tensor.ranked <2x2x3 : builtin.fp32 >
+        {
+          ^entry_block3v1(v6: index.index , v7: index.index , v8: index.index ):
+            v9 = tensor.extract input2_v1[v6, v7] : builtin.integer i64;
+            v10 = builtin.constant <builtin.integer <0: i64>> : builtin.integer i64;
+            v11 = llvm.icmp v9 <SLT> v10 : builtin.integer i1;
+            v12 = llvm.add v9, v16 <{nsw=false,nuw=false}>: builtin.integer i64;
+            v13 = llvm.select  v11 ? v12 : v9 : builtin.integer i64;
+            v14 = index.from_integer v13 : index.index ;
+            v15 = tensor.extract input1_v0[v14, v8] : builtin.fp32 ;
+            memref.yield v15
+        } !1;
+        onnx.return gather1_out1_v5
+    }
+}
+
+outlined_attributes:
+!0 = [builtin_given_names = builtin.given_names [input1, input2]]
+!1 = [builtin_given_names = builtin.given_names [gather1_out1]]

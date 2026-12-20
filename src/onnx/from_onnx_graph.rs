@@ -6,12 +6,15 @@
 use std::path::Path;
 
 use onnx_ir::{
-    ArgType, Argument, DType, DataId, Node, OnnxGraph, OnnxGraphBuilder, TensorData, ValueSource,
+    ArgType, Argument, DType, DataId, Node, OnnxGraph, OnnxGraphBuilder, TensorData, TensorDataExt,
+    ValueSource,
     node::{
         batch_norm::BatchNormConfig,
         padding::{AutoPad, PaddingConfig1d, PaddingConfig2d},
         reduce::{ReduceAxes, ReduceConfig},
         reshape::ReshapeInput,
+        slice::SliceInput,
+        unsqueeze::UnsqueezeConfig,
     },
 };
 
@@ -39,23 +42,27 @@ use pliron::{
 
 use crate::onnx::{
     attributes::{constant_value_attr, constant_value_attr_from_bytes},
-    dim_sizes::DimSizeProduct,
+    dim_sizes::{
+        DimSizeProduct, gen_dim_size, gen_div_ceil, gen_index_constant, gen_min, gen_slice_sizes,
+    },
     ops::{
-        AddOp, AveragePoolOp, CastOp, ConcatOp, ConstantOp, ConvOp, DivOp, ExpOp,
-        FloatUnaryOpInterface, LogOp, MatMulOp, MaxPoolOp, MulOp, PadsAttr, ReduceMaxOp,
+        AddOp, AveragePoolOp, CastOp, ConcatOp, ConstantOp, ConvOp, DivOp, ErfOp, ExpOp,
+        FloatUnaryOpInterface, GatherOp, LogOp, MatMulOp, MaxPoolOp, MulOp, PadsAttr, ReduceMaxOp,
         ReduceSumOp, ReluOp, ReshapeOp, ReturnOp, SqrtOp, SubOp, TransposeOp, concat_shape,
-        matmul_shapes, onnx_reduced_shape,
+        gather_shape, matmul_shapes, onnx_reduced_shape,
     },
     types::{
         arg_dtype, arg_type_to_type, dtype_to_type, is_arg_element_signed, is_arg_element_unsigned,
-        value_shape,
+        value_element_type, value_shape,
     },
 };
+use pliron_common_dialects::index::ops::IndexToIntegerOp;
+use pliron_tensor::memref::ops::SliceParam;
 use pliron_tensor::memref::type_interfaces::{Dimension, MultiDimensionalType, Shape, ShapedType};
 use pliron_tensor::tensor::attributes::{
     CastSignednessAttr, ConvParamsAttr, PoolParamsAttr, WindowParamsAttr,
 };
-use pliron_tensor::tensor::ops::window_count;
+use pliron_tensor::tensor::ops::{ExtractSliceOp, SplatOp, window_count};
 use pliron_tensor::tensor::types::{RankedTensorType, broadcast_shapes, can_broadcast_to};
 
 type OpInserter = IRInserter<DummyListener>;
@@ -86,8 +93,21 @@ pub enum FromOnnxGraphErr {
     MissingConstantData(String),
     #[error("The argument `{0}` of the node `{1}` must be a 2-D tensor")]
     NotAMatrix(String, String),
-    #[error("The node `{0}` needs a compile-time reshape shape")]
-    DynamicReshapeShape(String),
+    #[error("The shape input `{name}` of the node `{node}` must be computed from tensor shapes")]
+    NotAShapeValue { name: String, node: String },
+    #[error(
+        "The node `{node}` uses the shape value `{name}` as a tensor or a scalar, \
+         which is not supported"
+    )]
+    ShapeValueAsOperand { name: String, node: String },
+    #[error("The node `{0}` must select elements of a shape value with constant indices")]
+    DynamicShapeIndex(String),
+    #[error("The node `{node}` selects element {index} of a shape value of length {len}")]
+    ShapeIndexOutOfBounds {
+        node: String,
+        index: i64,
+        len: usize,
+    },
     #[error(
         "The node `{node}` reshapes to {result}, but the sizes of its dynamic dimensions \
          cannot be computed"
@@ -111,6 +131,26 @@ pub enum FromOnnxGraphErr {
     NotConcatenable { node: String, axis: usize },
     #[error("The node `{0}` needs compile-time reduction axes")]
     DynamicReduceAxes(String),
+    #[error("The node `{0}` computes the mean of non-float elements, which is not supported")]
+    NonFloatMean(String),
+    #[error(
+        "The node `{0}` needs the constant 2 as its exponent. Other exponents are not supported"
+    )]
+    UnsupportedExponent(String),
+    #[error("The node `{0}` needs compile-time axes")]
+    DynamicUnsqueezeAxes(String),
+    #[error(
+        "The node `{0}` needs compile-time axes and steps, \
+         and one start, end, axis and step for each sliced dimension"
+    )]
+    InvalidSliceParams(String),
+    #[error("The node `{node}` slices with the step {step}, but only positive steps are supported")]
+    UnsupportedSliceStep { node: String, step: i64 },
+    #[error(
+        "The node `{node}` slices dimension {dim} with a start or an end that must be \
+         subtracted from a runtime size, which is not supported"
+    )]
+    UnsupportedSliceBound { node: String, dim: usize },
     #[error("The input of the node `{0}` must be a tensor")]
     NotATensor(String),
     #[error(
@@ -148,11 +188,39 @@ pub enum FromOnnxGraphErr {
     },
 }
 
+/// Element of a [Definition::Shape].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShapeElement {
+    /// Compile time known Integer
+    Constant(i64),
+    /// Runtime size of a ranked `tensor`'s dynamic `dim`.
+    DimSize { tensor: Value, dim: usize },
+}
+
+impl ShapeElement {
+    /// Size of a ranked `tensor`'s `dim`, given its `dim_type`.
+    fn of_dim(tensor: Value, dim: usize, dim_type: &Dimension) -> Self {
+        match dim_type {
+            Dimension::Static(size) => ShapeElement::Constant(*size as i64),
+            Dimension::Dynamic => ShapeElement::DimSize { tensor, dim },
+        }
+    }
+}
+
+/// Definition of an ONNX name.
+#[derive(Debug, Clone)]
+pub enum Definition {
+    /// Value in the generated IR.
+    Value(Value),
+    /// Elements of a [shape](ArgType::Shape), or the only element of a scalar extracted from one.
+    Shape(Vec<ShapeElement>),
+}
+
 /// Values defined in one scope of [ValueScopes].
 #[derive(Default)]
 struct Scope {
-    /// ONNX names mapped to their pliron values.
-    names: HMap<String, Value>,
+    /// ONNX names mapped to their definitions.
+    names: HMap<String, Definition>,
     /// Static constant data IDs mapped to their materialized pliron values.
     statics: HMap<DataId, Value>,
 }
@@ -183,11 +251,11 @@ impl ValueScopes {
     }
 
     /// Insert in the current scope, rejecting duplicate definitions.
-    pub fn insert(&mut self, name: &str, value: Value) -> Result<()> {
+    pub fn insert(&mut self, name: &str, definition: Definition) -> Result<()> {
         if self
             .current()
             .names
-            .insert(name.to_string(), value)
+            .insert(name.to_string(), definition)
             .is_some()
         {
             return input_err_noloc!(FromOnnxGraphErr::DuplicateValue(name.to_string()));
@@ -195,12 +263,12 @@ impl ValueScopes {
         Ok(())
     }
 
-    /// Look up a value, starting from the innermost scope.
-    pub fn lookup(&self, name: &str) -> Option<Value> {
+    /// Look up a definition, starting from the innermost scope.
+    pub fn lookup(&self, name: &str) -> Option<&Definition> {
         self.scopes
             .iter()
             .rev()
-            .find_map(|scope| scope.names.get(name).copied())
+            .find_map(|scope| scope.names.get(name))
     }
 
     /// Insert the materialized static constant `id` in the current scope.
@@ -262,7 +330,7 @@ pub fn build_func(ctx: &mut Context, graph: &OnnxGraph, func_name: &str) -> Resu
     for (idx, input) in graph.inputs.iter().enumerate() {
         let arg = entry.deref(ctx).get_argument(idx);
         name_value(ctx, arg, &input.name);
-        scopes.insert(&input.name, arg)?;
+        scopes.insert(&input.name, Definition::Value(arg))?;
     }
 
     build_nodes(ctx, &mut ins, &mut scopes, graph)?;
@@ -290,13 +358,113 @@ fn build_nodes(
     graph: &OnnxGraph,
 ) -> Result<()> {
     for node in &graph.nodes {
+        if let Some(elements) = build_shape_node(ctx, ins, scopes, node)? {
+            scopes.insert(&node.outputs()[0].name, Definition::Shape(elements))?;
+            continue;
+        }
         let results = build_node(ctx, ins, scopes, node)?;
         for (output, result) in node.outputs().iter().zip(results) {
             name_value(ctx, result, &output.name);
-            scopes.insert(&output.name, result)?;
+            scopes.insert(&output.name, Definition::Value(result))?;
         }
     }
     Ok(())
+}
+
+/// Compute the elements of `node`'s result shape value.
+///
+/// Returns `None` if `node` doesn't compute a [shape value](Definition::Shape).
+fn build_shape_node(
+    ctx: &mut Context,
+    ins: &mut OpInserter,
+    scopes: &mut ValueScopes,
+    node: &Node,
+) -> Result<Option<Vec<ShapeElement>>> {
+    let elements = match node {
+        Node::Shape(shape) => {
+            expect_arity(node, shape.inputs.len(), 1, shape.outputs.len(), 1)?;
+            let input = &shape.inputs[0];
+            if let ArgType::Shape(len) = input.ty {
+                // A shape is a 1-D tensor, so its own shape is its length.
+                vec![ShapeElement::Constant(len as i64)]
+            } else {
+                let tensor = resolve_operand(ctx, ins, scopes, input, &shape.name)?;
+                let dims = value_shape(ctx, tensor.get_type(ctx)).ok_or_else(|| {
+                    input_error_noloc!(FromOnnxGraphErr::NotATensor(shape.name.clone()))
+                })?;
+                // onnx-ir ensures that `start` and `end` are not negative.
+                dims.iter()
+                    .enumerate()
+                    .take(shape.config.end)
+                    .skip(shape.config.start)
+                    .map(|(dim, dim_type)| ShapeElement::of_dim(tensor, dim, dim_type))
+                    .collect()
+            }
+        }
+
+        Node::Gather(gather) if matches!(gather.inputs[0].ty, ArgType::Shape(_)) => {
+            expect_arity(node, gather.inputs.len(), 2, gather.outputs.len(), 1)?;
+            let data = resolve_shape_value(scopes, &gather.inputs[0], &gather.name)?;
+            resolve_shape_value(scopes, &gather.inputs[1], &gather.name)?
+                .into_iter()
+                .map(|index| {
+                    let ShapeElement::Constant(index) = index else {
+                        return input_err_noloc!(FromOnnxGraphErr::DynamicShapeIndex(
+                            gather.name.clone()
+                        ));
+                    };
+                    // A negative index is relative to the end.
+                    let position = if index < 0 {
+                        index + data.len() as i64
+                    } else {
+                        index
+                    };
+                    usize::try_from(position)
+                        .ok()
+                        .and_then(|position| data.get(position).copied())
+                        .ok_or_else(|| {
+                            input_error_noloc!(FromOnnxGraphErr::ShapeIndexOutOfBounds {
+                                node: gather.name.clone(),
+                                index,
+                                len: data.len(),
+                            })
+                        })
+                })
+                .collect::<Result<Vec<_>>>()?
+        }
+
+        // A scalar becomes a shape of length 1.
+        Node::Unsqueeze(unsqueeze) if matches!(unsqueeze.outputs[0].ty, ArgType::Shape(_)) => {
+            // The optional second input holds the axes. Axis 0 is the only valid one.
+            let num_inputs = unsqueeze.inputs.len().clamp(1, 2);
+            expect_arity(
+                node,
+                unsqueeze.inputs.len(),
+                num_inputs,
+                unsqueeze.outputs.len(),
+                1,
+            )?;
+            resolve_shape_value(scopes, &unsqueeze.inputs[0], &unsqueeze.name)?
+        }
+
+        Node::Concat(concat) if matches!(concat.outputs[0].ty, ArgType::Shape(_)) => {
+            expect_arity(
+                node,
+                concat.inputs.len(),
+                concat.inputs.len().max(1),
+                concat.outputs.len(),
+                1,
+            )?;
+            let mut elements = Vec::new();
+            for input in &concat.inputs {
+                elements.extend(resolve_shape_value(scopes, input, &concat.name)?);
+            }
+            elements
+        }
+
+        _ => return Ok(None),
+    };
+    Ok(Some(elements))
 }
 
 /// Build one supported ONNX node and return its results.
@@ -470,6 +638,7 @@ fn build_node(
             Ok(vec![result])
         }
 
+        Node::Erf(erf) => build_unary::<ErfOp>(ctx, ins, scopes, node, &erf.inputs, &erf.outputs),
         Node::Exp(exp) => build_unary::<ExpOp>(ctx, ins, scopes, node, &exp.inputs, &exp.outputs),
         Node::Log(log) => build_unary::<LogOp>(ctx, ins, scopes, node, &log.inputs, &log.outputs),
         Node::Sqrt(sqrt) => {
@@ -507,6 +676,39 @@ fn build_node(
             &reduce.config,
             ReduceSumOp::new,
         ),
+
+        Node::ReduceMean(reduce) => build_reduce_mean(
+            ctx,
+            ins,
+            scopes,
+            node,
+            (&reduce.inputs, &reduce.outputs),
+            &reduce.config,
+        ),
+
+        // `pow(x, 2) = x * x`
+        Node::Pow(pow) => {
+            let (inputs, outputs) = (&pow.inputs, &pow.outputs);
+            expect_arity(node, inputs.len(), 2, outputs.len(), 1)?;
+            let base = resolve_operand(ctx, ins, scopes, &inputs[0], &pow.name)?;
+            let is_two = inputs[1]
+                .value()
+                .filter(|exponent| exponent.num_elements() == 1)
+                .and_then(|exponent| exponent.scalar_f64().ok())
+                .is_some_and(|exponent| exponent == 2.0);
+            // The result has the base's shape when the exponent doesn't add dimensions.
+            let exponent_rank = match &inputs[1].ty {
+                ArgType::Tensor(ty) => ty.rank,
+                _ => 0,
+            };
+            let base_rank = value_shape(ctx, base.get_type(ctx)).map_or(0, |shape| shape.rank());
+            if !is_two || exponent_rank > base_rank {
+                return input_err_noloc!(FromOnnxGraphErr::UnsupportedExponent(pow.name.clone()));
+            }
+            let declared = arg_type_to_type(ctx, &outputs[0].ty)?;
+            let result = gen_binary(ctx, ins, node, base, base, declared, MulOp::new)?;
+            Ok(vec![result])
+        }
 
         // `softmax(x) = exp(x - m) / sum(exp(x - m))` along `axis`, where
         // - `m` is the maximum of `x` along `axis`
@@ -733,6 +935,74 @@ fn build_node(
             Ok(vec![result])
         }
 
+        Node::Gather(gather) => {
+            let (inputs, outputs) = (&gather.inputs, &gather.outputs);
+            expect_arity(node, inputs.len(), 2, outputs.len(), 1)?;
+            let data = resolve_operand(ctx, ins, scopes, &inputs[0], &gather.name)?;
+            let mut indices = resolve_operand(ctx, ins, scopes, &inputs[1], &gather.name)?;
+            if matches!(inputs[1].ty, ArgType::ScalarTensor(_)) {
+                // This ONNX scalar is represented by a tensor of shape `[1]`.
+                indices = gen_static_reshape(ctx, ins, indices, Shape::default())?;
+            }
+            let not_a_tensor =
+                || input_error_noloc!(FromOnnxGraphErr::NotATensor(gather.name.clone()));
+            let data_ty = TypedHandle::<RankedTensorType>::from_handle(data.get_type(ctx), ctx)
+                .map_err(|_| not_a_tensor())?;
+            let element_type = data_ty.deref(ctx).element_type();
+            let data_shape = data_ty.deref(ctx).shape().clone();
+            let inferred = value_shape(ctx, indices.get_type(ctx))
+                .and_then(|indices| gather_shape(&data_shape, &indices, gather.config.axis))
+                .ok_or_else(not_a_tensor)?;
+            let is_scalar = inferred.rank() == 0;
+            // onnx-ir does not declare any dimension size, so the inferred shape is complete.
+            let result_ty = RankedTensorType::get(ctx, element_type, inferred);
+            let op = GatherOp::new(ctx, data, indices, gather.config.axis, result_ty);
+            ins.append_op(ctx, &op);
+            let mut result = op.get_result(ctx);
+            if is_scalar {
+                result = gen_static_reshape(ctx, ins, result, vec![Dimension::Static(1)].into())?;
+            }
+            Ok(vec![result])
+        }
+
+        Node::Unsqueeze(unsqueeze) => {
+            let (inputs, outputs) = (&unsqueeze.inputs, &unsqueeze.outputs);
+            // Axes are an optional input. We read them through `config`.
+            let num_inputs = inputs.len().clamp(1, 2);
+            expect_arity(node, inputs.len(), num_inputs, outputs.len(), 1)?;
+            let UnsqueezeConfig::Static(axes) = &unsqueeze.config else {
+                return input_err_noloc!(FromOnnxGraphErr::DynamicUnsqueezeAxes(
+                    unsqueeze.name.clone()
+                ));
+            };
+            let input = resolve_operand(ctx, ins, scopes, &inputs[0], &unsqueeze.name)?;
+            build_unsqueeze(ctx, ins, node, input, &inputs[0].ty, axes)
+        }
+
+        Node::Slice(slice) => {
+            let (inputs, outputs) = (&slice.inputs, &slice.outputs);
+            // Slice parameters are optional inputs. We read them through `config`.
+            let num_inputs = inputs.len().clamp(1, 5);
+            expect_arity(node, inputs.len(), num_inputs, outputs.len(), 1)?;
+            let resolve_bounds = |bounds: &SliceInput| match bounds {
+                SliceInput::Static(values) => {
+                    Ok(values.iter().copied().map(ShapeElement::Constant).collect())
+                }
+                SliceInput::Runtime(input) => {
+                    resolve_shape_value(scopes, &inputs[input.input_index], &slice.name)
+                }
+            };
+            let starts: Vec<_> = resolve_bounds(&slice.config.starts)?;
+            let ends: Vec<_> = resolve_bounds(&slice.config.ends)?;
+            let (Some(SliceInput::Static(axes)), Some(SliceInput::Static(steps))) =
+                (&slice.config.axes, &slice.config.steps)
+            else {
+                return input_err_noloc!(FromOnnxGraphErr::InvalidSliceParams(slice.name.clone()));
+            };
+            let input = resolve_operand(ctx, ins, scopes, &inputs[0], &slice.name)?;
+            build_slice(ctx, ins, node, input, (&starts, &ends), (axes, steps))
+        }
+
         Node::Transpose(transpose) => {
             expect_arity(node, transpose.inputs.len(), 1, transpose.outputs.len(), 1)?;
             let input = resolve_operand(ctx, ins, scopes, &transpose.inputs[0], &transpose.name)?;
@@ -752,18 +1022,24 @@ fn build_node(
 
         Node::Reshape(reshape) => {
             expect_arity(node, reshape.inputs.len(), 2, reshape.outputs.len(), 1)?;
-            let ReshapeInput::Static(spec) = &reshape.config.shape else {
-                return input_err_noloc!(FromOnnxGraphErr::DynamicReshapeShape(
-                    reshape.name.clone()
-                ));
+            let spec = match &reshape.config.shape {
+                ReshapeInput::Static(spec) => {
+                    spec.iter().copied().map(ShapeElement::Constant).collect()
+                }
+                ReshapeInput::Runtime(_) => {
+                    resolve_shape_value(scopes, &reshape.inputs[1], &reshape.name)?
+                }
             };
             let input = resolve_operand(ctx, ins, scopes, &reshape.inputs[0], &reshape.name)?;
+            let declared = arg_type_to_type(ctx, &reshape.outputs[0].ty)?;
+            let inferred = value_shape(ctx, input.get_type(ctx))
+                .map(|input_shape| infer_reshape_shape(&input_shape, &spec));
             let result_ty = TypedHandle::<RankedTensorType>::from_handle(
-                arg_type_to_type(ctx, &reshape.outputs[0].ty)?,
+                refine_result_type(ctx, node, declared, inferred)?,
                 ctx,
             )?;
             let dynamic_dims =
-                gen_reshape_dynamic_dim_sizes(ctx, ins, node, input, spec, result_ty)?;
+                gen_reshape_dynamic_dim_sizes(ctx, ins, node, input, &spec, result_ty)?;
             let op = ReshapeOp::new(ctx, input, dynamic_dims, result_ty);
             let result = op.get_result(ctx);
             ins.append_op(ctx, &op);
@@ -835,8 +1111,6 @@ type ReduceOpBuilder<T> =
     fn(&mut Context, Value, Vec<usize>, bool, TypedHandle<RankedTensorType>) -> T;
 
 /// Build an ONNX reduction node with the configuration `config`.
-///
-/// An empty `axes` reduces all dimensions, or none if `noop_with_empty_axes` is set.
 fn build_reduce<T: Op>(
     ctx: &mut Context,
     ins: &mut OpInserter,
@@ -846,18 +1120,10 @@ fn build_reduce<T: Op>(
     config: &ReduceConfig,
     new_op: ReduceOpBuilder<T>,
 ) -> Result<Vec<Value>> {
-    // The optional second input holds the axes, which `config` already has.
-    let num_inputs = inputs.len().clamp(1, 2);
-    expect_arity(node, inputs.len(), num_inputs, outputs.len(), 1)?;
-    let ReduceAxes::Static(axes) = &config.axes else {
-        return input_err_noloc!(FromOnnxGraphErr::DynamicReduceAxes(node.name().to_string()));
-    };
-    let input = resolve_operand(ctx, ins, scopes, &inputs[0], node.name())?;
-    let rank = value_shape(ctx, input.get_type(ctx)).map_or(0, |shape| shape.rank());
-    let reduced_dims = match (axes.is_empty(), config.noop_with_empty_axes) {
-        (true, true) => return Ok(vec![input]),
-        (true, false) => (0..rank).collect(),
-        (false, _) => axes.clone(),
+    let (input, reduced_dims) =
+        resolve_reduction(ctx, ins, scopes, node, (inputs, outputs), config)?;
+    let Some(reduced_dims) = reduced_dims else {
+        return Ok(vec![input]);
     };
     let declared = arg_type_to_type(ctx, &outputs[0].ty)?;
     let result = gen_reduce(
@@ -870,6 +1136,90 @@ fn build_reduce<T: Op>(
         new_op,
     )?;
     Ok(vec![result])
+}
+
+/// Build an ONNX `ReduceMean` node: the sum of the reduced elements divided by their count.
+fn build_reduce_mean(
+    ctx: &mut Context,
+    ins: &mut OpInserter,
+    scopes: &mut ValueScopes,
+    node: &Node,
+    (inputs, outputs): (&[Argument], &[Argument]),
+    config: &ReduceConfig,
+) -> Result<Vec<Value>> {
+    let (input, reduced_dims) =
+        resolve_reduction(ctx, ins, scopes, node, (inputs, outputs), config)?;
+    let Some(reduced_dims) = reduced_dims else {
+        return Ok(vec![input]);
+    };
+    let Some(dtype) = arg_dtype(&inputs[0].ty).filter(DType::is_float) else {
+        return input_err_noloc!(FromOnnxGraphErr::NonFloatMean(node.name().to_string()));
+    };
+    let declared = arg_type_to_type(ctx, &outputs[0].ty)?;
+    let sum = gen_reduce(
+        ctx,
+        ins,
+        node,
+        input,
+        (reduced_dims.clone(), config.keepdims),
+        Some(declared),
+        ReduceSumOp::new,
+    )?;
+
+    let count = DimSizeProduct::of_dims(ctx, input, reduced_dims);
+    let count = match count.static_value() {
+        Some(count) => gen_scalar_constant(ctx, ins, count as f64, dtype)?,
+        None => {
+            let i64_type = dtype_to_type(ctx, DType::I64)?;
+            let count = count.gen_value(ctx, ins);
+            let count = IndexToIntegerOp::new(ctx, count, i64_type);
+            ins.append_op(ctx, &count);
+            let count = count.get_result(ctx);
+            let signedness = CastSignednessAttr {
+                input_is_signed: true,
+                result_is_signed: false,
+            };
+            let float_type = dtype_to_type(ctx, dtype)?;
+            let count = CastOp::new(ctx, count, float_type, signedness);
+            ins.append_op(ctx, &count);
+            count.get_result(ctx)
+        }
+    };
+    let sum_ty = sum.get_type(ctx);
+    let mean = gen_binary(ctx, ins, node, sum, count, sum_ty, DivOp::new)?;
+    Ok(vec![mean])
+}
+
+/// Resolve the input and the reduced dimensions of an ONNX reduction node.
+///
+/// `noop_with_empty_axes` behaviour on an empty `axes`:
+/// - `true`: the node is a no-op and the caller must use the returned input as the node's result.
+///   There are no reduced dimensions (`None`).
+/// - `false`: all dimensions are reduced.
+fn resolve_reduction(
+    ctx: &mut Context,
+    ins: &mut OpInserter,
+    scopes: &mut ValueScopes,
+    node: &Node,
+    (inputs, outputs): (&[Argument], &[Argument]),
+    config: &ReduceConfig,
+) -> Result<(Value, Option<Vec<usize>>)> {
+    // Axes are an optional input. We read them through `config`.
+    let num_inputs = inputs.len().clamp(1, 2);
+    expect_arity(node, inputs.len(), num_inputs, outputs.len(), 1)?;
+    let ReduceAxes::Static(axes) = &config.axes else {
+        return input_err_noloc!(FromOnnxGraphErr::DynamicReduceAxes(node.name().to_string()));
+    };
+    let input = resolve_operand(ctx, ins, scopes, &inputs[0], node.name())?;
+    let reduced_dims = match (axes.is_empty(), config.noop_with_empty_axes) {
+        (true, true) => None,
+        (true, false) => {
+            let rank = value_shape(ctx, input.get_type(ctx)).map_or(0, |shape| shape.rank());
+            Some((0..rank).collect())
+        }
+        (false, _) => Some(axes.clone()),
+    };
+    Ok((input, reduced_dims))
 }
 
 /// Spatial window of an ONNX sliding window node.
@@ -1222,6 +1572,162 @@ fn gen_reduce<T: Op>(
     Ok(result)
 }
 
+/// Build an ONNX `Unsqueeze` of `input : input_ty`.
+///
+/// Sets `result_shape[axes[i]] = 1`, and fills the other dimensions from `input`, in order.
+/// onnx-ir ensures that `axes` are in bounds and unique.
+fn build_unsqueeze(
+    ctx: &mut Context,
+    ins: &mut OpInserter,
+    node: &Node,
+    input: Value,
+    input_ty: &ArgType,
+    axes: &[i64],
+) -> Result<Vec<Value>> {
+    let not_a_tensor = || input_error_noloc!(FromOnnxGraphErr::NotATensor(node.name().to_string()));
+    let input_shape = match input_ty {
+        // This ONNX scalar is represented by a tensor of shape `[1]`.
+        ArgType::ScalarTensor(_) => Shape::default(),
+        _ => value_shape(ctx, input.get_type(ctx)).ok_or_else(not_a_tensor)?,
+    };
+    let element_type = value_element_type(ctx, input.get_type(ctx)).ok_or_else(not_a_tensor)?;
+
+    let result_rank = input_shape.rank() + axes.len();
+    let mut result_shape: Shape = vec![Dimension::Static(1); result_rank].into();
+    // The result dimension of each input dimension.
+    let kept_dims = (0..result_rank as i64)
+        .filter(|dim| !axes.contains(dim) && !axes.contains(&(dim - result_rank as i64)));
+    let mut dynamic_dims = Vec::new();
+    for (input_dim, result_dim) in kept_dims.enumerate() {
+        let size = &input_shape[input_dim];
+        result_shape[result_dim as usize] = size.clone();
+        if matches!(size, Dimension::Dynamic) {
+            dynamic_dims.push(gen_dim_size(ctx, ins, input, input_dim));
+        }
+    }
+    let result_ty = RankedTensorType::get(ctx, element_type, result_shape);
+
+    let is_tensor = TypedHandle::<RankedTensorType>::from_handle(input.get_type(ctx), ctx).is_ok();
+    let result = if is_tensor {
+        let op = ReshapeOp::new(ctx, input, dynamic_dims, result_ty);
+        ins.append_op(ctx, &op);
+        op.get_result(ctx)
+    } else {
+        // The result has only one element.
+        let op = SplatOp::new(ctx, input, dynamic_dims, result_ty);
+        ins.append_op(ctx, &op);
+        op.get_result(ctx)
+    };
+    Ok(vec![result])
+}
+
+/// Build an ONNX `Slice` of `input`, as a `tensor.extract_slice`.
+///
+/// `axes[i]` is sliced to `[starts[i], ends[i])`, with `steps[i]`.
+/// The other dimensions remain as-is.
+fn build_slice(
+    ctx: &mut Context,
+    ins: &mut OpInserter,
+    node: &Node,
+    input: Value,
+    (starts, ends): (&[ShapeElement], &[ShapeElement]),
+    (axes, steps): (&[i64], &[i64]),
+) -> Result<Vec<Value>> {
+    let name = || node.name().to_string();
+    if TypedHandle::<RankedTensorType>::from_handle(input.get_type(ctx), ctx).is_err() {
+        return input_err_noloc!(FromOnnxGraphErr::NotATensor(name()));
+    }
+    let mut sizes = gen_slice_sizes(ctx, ins, input);
+    let rank = sizes.len();
+    let mut offsets = vec![SliceParam::Static(0); rank];
+    let mut slice_steps = vec![SliceParam::Static(1); rank];
+    if [starts.len(), ends.len(), steps.len()] != [axes.len(); 3] {
+        return input_err_noloc!(FromOnnxGraphErr::InvalidSliceParams(name()));
+    }
+
+    for (i, &axis) in axes.iter().enumerate() {
+        // onnx-ir makes `axes` non-negative.
+        let dim = usize::try_from(axis)
+            .ok()
+            .filter(|dim| *dim < rank && !axes[..i].contains(&axis))
+            .ok_or_else(|| input_error_noloc!(FromOnnxGraphErr::InvalidSliceParams(name())))?;
+        let step = usize::try_from(steps[i])
+            .ok()
+            .filter(|step| *step != 0)
+            .ok_or_else(|| {
+                input_error_noloc!(FromOnnxGraphErr::UnsupportedSliceStep {
+                    node: name(),
+                    step: steps[i],
+                })
+            })?;
+        let unsupported_bound =
+            || input_error_noloc!(FromOnnxGraphErr::UnsupportedSliceBound { node: name(), dim });
+        let start = gen_slice_bound(ctx, ins, starts[i], (input, dim), &sizes[dim])
+            .ok_or_else(unsupported_bound)?;
+        let end = gen_slice_bound(ctx, ins, ends[i], (input, dim), &sizes[dim])
+            .ok_or_else(unsupported_bound)?;
+        sizes[dim] = match (&start, end) {
+            (SliceParam::Static(start), SliceParam::Static(end)) => {
+                SliceParam::Static(end.saturating_sub(*start).div_ceil(step))
+            }
+            (SliceParam::Static(0), SliceParam::Dynamic(end)) => {
+                SliceParam::Dynamic(gen_div_ceil(ctx, ins, end, step))
+            }
+            _ => return Err(unsupported_bound()),
+        };
+        offsets[dim] = start;
+        slice_steps[dim] = SliceParam::Static(step);
+    }
+
+    // We ignore the type declared by onnx-ir since it is incorrect for runtime bounds:
+    // it uses the input's size for a sliced dimension.
+    let op = ExtractSliceOp::new(ctx, input, offsets, sizes, slice_steps);
+    ins.append_op(ctx, &op);
+    Ok(vec![op.get_result(ctx)])
+}
+
+/// Generate code to normalize an ONNX `Slice` start or end `bound`
+/// in `dim` of `tensor`, given its `dim_size`.
+///
+/// - A negative `bound` is relative to the end of the dimension: `bound + dim_size`.
+/// - The result is clamped to `[0, dim_size]`.
+///
+/// Returns `None` if `bound` is negative and the dimension is dynamic.
+fn gen_slice_bound(
+    ctx: &mut Context,
+    ins: &mut OpInserter,
+    bound: ShapeElement,
+    (tensor, dim): (Value, usize),
+    dim_size: &SliceParam,
+) -> Option<SliceParam> {
+    let bound = match (bound, dim_size) {
+        (ShapeElement::Constant(bound), SliceParam::Static(dim_size)) => {
+            let magnitude = usize::try_from(bound.unsigned_abs()).unwrap_or(usize::MAX);
+            return Some(SliceParam::Static(if bound < 0 {
+                dim_size.saturating_sub(magnitude)
+            } else {
+                magnitude.min(*dim_size)
+            }));
+        }
+        (ShapeElement::Constant(0), _) => return Some(SliceParam::Static(0)),
+        // ONNX uses the largest integer for the end of a dimension of unknown size.
+        (ShapeElement::Constant(i64::MAX), _) => return Some(dim_size.clone()),
+        (ShapeElement::Constant(bound), _) => {
+            let bound = usize::try_from(bound).ok()?;
+            gen_index_constant(ctx, ins, bound)
+        }
+        (bound, _) if bound == (ShapeElement::DimSize { tensor, dim }) => {
+            return Some(dim_size.clone());
+        }
+        (ShapeElement::DimSize { tensor, dim }, _) => gen_dim_size(ctx, ins, tensor, dim),
+    };
+    let dim_size = match dim_size {
+        SliceParam::Static(size) => gen_index_constant(ctx, ins, *size),
+        SliceParam::Dynamic(size) => *size,
+    };
+    Some(SliceParam::Dynamic(gen_min(ctx, ins, bound, dim_size)))
+}
+
 /// Generate the matrix product of `lhs` and `rhs`, and return its result.
 ///
 /// The `declared` result type is refined with the product shape of the operands.
@@ -1247,6 +1753,21 @@ fn gen_matmul(
     Ok(result)
 }
 
+/// Generate a reshape of the ranked tensor `input` to the static `shape`, and return its result.
+fn gen_static_reshape(
+    ctx: &mut Context,
+    ins: &mut OpInserter,
+    input: Value,
+    shape: Shape,
+) -> Result<Value> {
+    let input_ty = TypedHandle::<RankedTensorType>::from_handle(input.get_type(ctx), ctx)?;
+    let element_type = input_ty.deref(ctx).element_type();
+    let result_ty = RankedTensorType::get(ctx, element_type, shape);
+    let op = ReshapeOp::new(ctx, input, vec![], result_ty);
+    ins.append_op(ctx, &op);
+    Ok(op.get_result(ctx))
+}
+
 /// Check that the reshape `node` has a static result type.
 fn require_static_reshape(
     ctx: &Context,
@@ -1263,10 +1784,47 @@ fn require_static_reshape(
     Ok(())
 }
 
+/// Infer the result shape of an ONNX `Reshape` of `input_shape`, given the shape input `spec`.
+///
+/// `spec` is described in [gen_reshape_dynamic_dim_sizes].
+fn infer_reshape_shape(input_shape: &Shape, spec: &[ShapeElement]) -> Shape {
+    let mut result: Shape = spec
+        .iter()
+        .enumerate()
+        .map(|(dim, element)| match element {
+            ShapeElement::Constant(0) => input_shape.get(dim).cloned(),
+            ShapeElement::Constant(size) => usize::try_from(*size).ok().map(Dimension::Static),
+            ShapeElement::DimSize { .. } => None,
+        })
+        .map(|size| size.unwrap_or(Dimension::Dynamic))
+        .collect();
+
+    // Compute the `-1` dimension if all the other sizes are static.
+    if let Some(inferred_dim) = spec
+        .iter()
+        .position(|element| *element == ShapeElement::Constant(-1))
+    {
+        let others: Shape = result
+            .iter()
+            .enumerate()
+            .filter(|(dim, _)| *dim != inferred_dim)
+            .map(|(_, size)| size.clone())
+            .collect();
+        if let (Some(total), Some(others)) = (input_shape.num_elements(), others.num_elements())
+            && others != 0
+            && total % others == 0
+        {
+            result[inferred_dim] = Dimension::Static(total / others);
+        }
+    }
+    result
+}
+
 /// Generate code for the dynamic dimension sizes of `reshape_result_ty`.
 ///
-/// The size of a dynamic result dimension `i` is computed from the ONNX shape input entry
+/// The size of a dynamic result dimension `i` is computed from the ONNX shape input element
 /// `spec[i]`:
+/// - a [runtime size](ShapeElement::DimSize), assumed to be non-zero
 /// - `0`: the size of `reshape_input` dimension `i`
 /// - `-1`: the number of `reshape_input` elements, divided by the sizes of the other
 ///   result dimensions
@@ -1275,7 +1833,7 @@ fn gen_reshape_dynamic_dim_sizes(
     ins: &mut OpInserter,
     reshape_node: &Node,
     reshape_input: Value,
-    spec: &[i64],
+    spec: &[ShapeElement],
     reshape_result_ty: TypedHandle<RankedTensorType>,
 ) -> Result<Vec<Value>> {
     let result_shape = reshape_result_ty.deref(ctx).shape().clone();
@@ -1291,10 +1849,13 @@ fn gen_reshape_dynamic_dim_sizes(
         return not_computable(ctx);
     }
 
-    // The result dimension `dim`'s size is known when it is static or `spec[dim]` is `0`.
+    // The result `dim` size. `None` if `spec[dim]` is `-1`.
     let known_result_dim_size = |dim: usize| match (&result_shape[dim], spec[dim]) {
         (Dimension::Static(size), _) => Some(DimSizeProduct::of_static(*size)),
-        (Dimension::Dynamic, 0) if dim < input_rank => {
+        (Dimension::Dynamic, ShapeElement::DimSize { tensor, dim }) => {
+            Some(DimSizeProduct::of_dims(ctx, tensor, [dim]))
+        }
+        (Dimension::Dynamic, ShapeElement::Constant(0)) if dim < input_rank => {
             Some(DimSizeProduct::of_dims(ctx, reshape_input, [dim]))
         }
         (Dimension::Dynamic, _) => None,
@@ -1305,7 +1866,7 @@ fn gen_reshape_dynamic_dim_sizes(
         if !matches!(size, Dimension::Dynamic) {
             continue;
         }
-        let size = if spec[dim] == -1 {
+        let size = if spec[dim] == ShapeElement::Constant(-1) {
             // `reshape_input` element count / product of the other result dimension sizes.
             (0..result_shape.rank())
                 .filter(|other| *other != dim)
@@ -1319,7 +1880,7 @@ fn gen_reshape_dynamic_dim_sizes(
                     (dividend, Some(divisor))
                 })
         } else {
-            // The known size, from a `0`.
+            // `spec[dim]` is a runtime size or `0`.
             known_result_dim_size(dim).map(|size| (size, None))
         };
         let Some(size) = size else {
@@ -1512,18 +2073,26 @@ fn resolve_operand(
     arg: &Argument,
     node_name: &str,
 ) -> Result<Value> {
+    let as_value = |definition: &Definition| match definition {
+        Definition::Value(value) => Ok(*value),
+        Definition::Shape(_) => input_err_noloc!(FromOnnxGraphErr::ShapeValueAsOperand {
+            name: arg.name.clone(),
+            node: node_name.to_string(),
+        }),
+    };
     match arg.value_source {
         ValueSource::Dynamic => scopes
             .lookup(&arg.name)
-            .ok_or_else(|| input_error_noloc!(FromOnnxGraphErr::UndefinedValue(arg.name.clone()))),
+            .ok_or_else(|| input_error_noloc!(FromOnnxGraphErr::UndefinedValue(arg.name.clone())))
+            .and_then(as_value),
 
         // Materialize a constant at its first use, and share it with all its other uses.
         ValueSource::Constant => match scopes.lookup(&arg.name) {
-            Some(value) => Ok(value),
+            Some(definition) => as_value(definition),
             None => {
                 let value = materialize_constant(ctx, ins, arg)?;
                 name_value(ctx, value, &arg.name);
-                scopes.insert(&arg.name, value)?;
+                scopes.insert(&arg.name, Definition::Value(value))?;
                 Ok(value)
             }
         },
@@ -1541,6 +2110,34 @@ fn resolve_operand(
             arg.name.clone(),
             node_name.to_string()
         )),
+    }
+}
+
+/// Resolve `arg`'s elements.
+///
+/// `arg` must be a constant integer tensor or scalar, or a [shape value](Definition::Shape).
+fn resolve_shape_value(
+    scopes: &ValueScopes,
+    arg: &Argument,
+    node_name: &str,
+) -> Result<Vec<ShapeElement>> {
+    let not_a_shape = || {
+        input_error_noloc!(FromOnnxGraphErr::NotAShapeValue {
+            name: arg.name.clone(),
+            node: node_name.to_string(),
+        })
+    };
+    if !matches!(arg.value_source, ValueSource::Dynamic) {
+        let values = arg
+            .value()
+            .and_then(|data| data.to_i64_vec().ok())
+            .ok_or_else(not_a_shape)?;
+        return Ok(values.into_iter().map(ShapeElement::Constant).collect());
+    }
+    match scopes.lookup(&arg.name) {
+        Some(Definition::Shape(elements)) => Ok(elements.clone()),
+        Some(Definition::Value(_)) => Err(not_a_shape()),
+        None => input_err_noloc!(FromOnnxGraphErr::UndefinedValue(arg.name.clone())),
     }
 }
 

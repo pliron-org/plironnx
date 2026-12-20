@@ -1,0 +1,98 @@
+builtin.module @onnx_module 
+{
+  ^block1v1():
+    builtin.func @model: builtin.function <(tensor.ranked <?x?x8 : builtin.fp32 >) -> (tensor.ranked <?x?x8 : builtin.fp32 >, tensor.ranked <?x8 : builtin.fp32 >, tensor.ranked <1x1x1 : builtin.fp32 >)> 
+    {
+      ^entry_block2v1(x_v0: tensor.ranked <?x?x8 : builtin.fp32 >) !0:
+        v30 = builtin.constant <builtin.single 0> : builtin.fp32 ;
+        v31 = index.constant <index.constant 0> : index.index ;
+        v32 = tensor.dim x_v0, v31 : index.index ;
+        v33 = index.constant <index.constant 1> : index.index ;
+        v34 = tensor.dim x_v0, v33 : index.index ;
+        v35 = tensor.splat v30, v32, v34 : tensor.ranked <?x?x1 : builtin.fp32 >;
+        v36 = tensor.reduce <Sum> [2] x_v0, v35 : tensor.ranked <?x?x1 : builtin.fp32 >;
+        v37 = builtin.constant <builtin.single 8> : builtin.fp32 ;
+        v38 = index.constant <index.constant 0> : index.index ;
+        v39 = tensor.dim v36, v38 : index.index ;
+        v40 = index.constant <index.constant 1> : index.index ;
+        v41 = tensor.dim v36, v40 : index.index ;
+        v42 = tensor.splat v37, v39, v41 : tensor.ranked <?x?x1 : builtin.fp32 >;
+        reducemean1_out1_v43 = tensor.div v36, v42 : tensor.ranked <?x?x1 : builtin.fp32 > !1;
+        v44 = index.constant <index.constant 0> : index.index ;
+        v45 = tensor.dim x_v0, v44 : index.index ;
+        v46 = index.constant <index.constant 1> : index.index ;
+        v47 = tensor.dim x_v0, v46 : index.index ;
+        v48 = tensor.broadcast reducemean1_out1_v43, v45, v47 : tensor.ranked <?x?x8 : builtin.fp32 >;
+        sub1_out1_v49 = tensor.sub x_v0, v48 : tensor.ranked <?x?x8 : builtin.fp32 > !2;
+        pow1_out1_v50 = tensor.mul sub1_out1_v49, sub1_out1_v49 : tensor.ranked <?x?x8 : builtin.fp32 > !3;
+        v51 = builtin.constant <builtin.single 0> : builtin.fp32 ;
+        v52 = index.constant <index.constant 0> : index.index ;
+        v53 = tensor.dim x_v0, v52 : index.index ;
+        v54 = index.constant <index.constant 1> : index.index ;
+        v55 = tensor.dim x_v0, v54 : index.index ;
+        v56 = tensor.splat v51, v53, v55 : tensor.ranked <?x?x1 : builtin.fp32 >;
+        v57 = tensor.reduce <Sum> [2] pow1_out1_v50, v56 : tensor.ranked <?x?x1 : builtin.fp32 >;
+        v58 = builtin.constant <builtin.single 8> : builtin.fp32 ;
+        v59 = index.constant <index.constant 0> : index.index ;
+        v60 = tensor.dim v57, v59 : index.index ;
+        v61 = index.constant <index.constant 1> : index.index ;
+        v62 = tensor.dim v57, v61 : index.index ;
+        v63 = tensor.splat v58, v60, v62 : tensor.ranked <?x?x1 : builtin.fp32 >;
+        reducemean2_out1_v64 = tensor.div v57, v63 : tensor.ranked <?x?x1 : builtin.fp32 > !4;
+        constant2_out1_v65 = tensor.constant <tensor.ranked <1 : builtin.fp32 > = splat 9.99999996E-13> : tensor.ranked <1 : builtin.fp32 > !5;
+        v66 = index.constant <index.constant 0> : index.index ;
+        v67 = tensor.dim v57, v66 : index.index ;
+        v68 = index.constant <index.constant 1> : index.index ;
+        v69 = tensor.dim v57, v68 : index.index ;
+        v70 = tensor.broadcast constant2_out1_v65, v67, v69 : tensor.ranked <?x?x1 : builtin.fp32 >;
+        add1_out1_v71 = tensor.add reducemean2_out1_v64, v70 : tensor.ranked <?x?x1 : builtin.fp32 > !6;
+        sqrt1_out1_v72 = tensor.sqrt add1_out1_v71 : tensor.ranked <?x?x1 : builtin.fp32 > !7;
+        v73 = index.constant <index.constant 0> : index.index ;
+        v74 = tensor.dim x_v0, v73 : index.index ;
+        v75 = index.constant <index.constant 1> : index.index ;
+        v76 = tensor.dim x_v0, v75 : index.index ;
+        v77 = tensor.broadcast sqrt1_out1_v72, v74, v76 : tensor.ranked <?x?x8 : builtin.fp32 >;
+        div1_out1_v78 = tensor.div sub1_out1_v49, v77 : tensor.ranked <?x?x8 : builtin.fp32 > !8;
+        v79 = builtin.constant <builtin.single 0> : builtin.fp32 ;
+        v80 = index.constant <index.constant 0> : index.index ;
+        v81 = tensor.dim x_v0, v80 : index.index ;
+        v82 = tensor.splat v79, v81 : tensor.ranked <?x1x8 : builtin.fp32 >;
+        v83 = tensor.reduce <Sum> [1] x_v0, v82 : tensor.ranked <?x1x8 : builtin.fp32 >;
+        v84 = index.constant <index.constant 0> : index.index ;
+        v85 = tensor.dim v83, v84 : index.index ;
+        v86 = tensor.reshape v83, v85 : tensor.ranked <?x8 : builtin.fp32 >;
+        v14 = index.constant <index.constant 1> : index.index ;
+        v15 = tensor.dim x_v0, v14 : index.index ;
+        v16 = index.to_integer v15 to builtin.integer i64;
+        v87 = llvm.sitofp v16 to builtin.fp32 ;
+        v90 = tensor.splat v87, v85 : tensor.ranked <?x8 : builtin.fp32 >;
+        reducemean3_out1_v91 = tensor.div v86, v90 : tensor.ranked <?x8 : builtin.fp32 > !9;
+        v98 = tensor.constant <tensor.ranked <1x1x1 : builtin.fp32 > = splat 0> : tensor.ranked <1x1x1 : builtin.fp32 >;
+        v94 = tensor.reduce <Sum> [0, 1, 2] x_v0, v98 : tensor.ranked <1x1x1 : builtin.fp32 >;
+        v20 = index.constant <index.constant 0> : index.index ;
+        v21 = tensor.dim x_v0, v20 : index.index ;
+        v22 = index.constant <index.constant 1> : index.index ;
+        v23 = tensor.dim x_v0, v22 : index.index ;
+        v24 = index.mul v21, v23 : index.index ;
+        v25 = index.constant <index.constant 8> : index.index ;
+        v26 = index.mul v24, v25 : index.index ;
+        v27 = index.to_integer v26 to builtin.integer i64;
+        v95 = llvm.sitofp v27 to builtin.fp32 ;
+        v96 = tensor.splat v95 : tensor.ranked <1x1x1 : builtin.fp32 >;
+        reducemean4_out1_v97 = tensor.div v94, v96 : tensor.ranked <1x1x1 : builtin.fp32 > !10;
+        onnx.return div1_out1_v78, reducemean3_out1_v91, reducemean4_out1_v97
+    }
+}
+
+outlined_attributes:
+!0 = [builtin_given_names = builtin.given_names [x]]
+!1 = [builtin_given_names = builtin.given_names [reducemean1_out1]]
+!2 = [builtin_given_names = builtin.given_names [sub1_out1]]
+!3 = [builtin_given_names = builtin.given_names [pow1_out1]]
+!4 = [builtin_given_names = builtin.given_names [reducemean2_out1]]
+!5 = [builtin_given_names = builtin.given_names [constant2_out1]]
+!6 = [builtin_given_names = builtin.given_names [add1_out1]]
+!7 = [builtin_given_names = builtin.given_names [sqrt1_out1]]
+!8 = [builtin_given_names = builtin.given_names [div1_out1]]
+!9 = [builtin_given_names = builtin.given_names [reducemean3_out1]]
+!10 = [builtin_given_names = builtin.given_names [reducemean4_out1]]

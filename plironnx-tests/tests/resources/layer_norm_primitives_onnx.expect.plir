@@ -1,0 +1,51 @@
+builtin.module @onnx_module 
+{
+  ^block1v1():
+    builtin.func @model: builtin.function <(tensor.ranked <?x?x8 : builtin.fp32 >) -> (tensor.ranked <?x?x8 : builtin.fp32 >, tensor.ranked <?x8 : builtin.fp32 >, tensor.ranked <1x1x1 : builtin.fp32 >)> 
+    {
+      ^entry_block2v1(x_v0: tensor.ranked <?x?x8 : builtin.fp32 >) !0:
+        v1 = onnx.reduce_sum x_v0 [2] keepdims=true : tensor.ranked <?x?x1 : builtin.fp32 >;
+        v2 = onnx.constant <builtin.single 8> : builtin.fp32 ;
+        reducemean1_out1_v3 = onnx.div v1, v2 : tensor.ranked <?x?x1 : builtin.fp32 > !1;
+        sub1_out1_v4 = onnx.sub x_v0, reducemean1_out1_v3 : tensor.ranked <?x?x8 : builtin.fp32 > !2;
+        pow1_out1_v5 = onnx.mul sub1_out1_v4, sub1_out1_v4 : tensor.ranked <?x?x8 : builtin.fp32 > !3;
+        v6 = onnx.reduce_sum pow1_out1_v5 [2] keepdims=true : tensor.ranked <?x?x1 : builtin.fp32 >;
+        v7 = onnx.constant <builtin.single 8> : builtin.fp32 ;
+        reducemean2_out1_v8 = onnx.div v6, v7 : tensor.ranked <?x?x1 : builtin.fp32 > !4;
+        constant2_out1_v9 = onnx.constant <memref.dense_elements <tensor.ranked <1 : builtin.fp32 > = splat 9.99999996E-13>> : tensor.ranked <1 : builtin.fp32 > !5;
+        add1_out1_v10 = onnx.add reducemean2_out1_v8, constant2_out1_v9 : tensor.ranked <?x?x1 : builtin.fp32 > !6;
+        sqrt1_out1_v11 = onnx.sqrt add1_out1_v10 : tensor.ranked <?x?x1 : builtin.fp32 > !7;
+        div1_out1_v12 = onnx.div sub1_out1_v4, sqrt1_out1_v11 : tensor.ranked <?x?x8 : builtin.fp32 > !8;
+        v13 = onnx.reduce_sum x_v0 [1] keepdims=false : tensor.ranked <?x8 : builtin.fp32 >;
+        v14 = index.constant <index.constant 1> : index.index ;
+        v15 = tensor.dim x_v0, v14 : index.index ;
+        v16 = index.to_integer v15 to builtin.integer i64;
+        v17 = onnx.cast v16 to builtin.fp32  {input_is_signed=true,result_is_signed=false};
+        reducemean3_out1_v18 = onnx.div v13, v17 : tensor.ranked <?x8 : builtin.fp32 > !9;
+        v19 = onnx.reduce_sum x_v0 [0, 1, 2] keepdims=true : tensor.ranked <1x1x1 : builtin.fp32 >;
+        v20 = index.constant <index.constant 0> : index.index ;
+        v21 = tensor.dim x_v0, v20 : index.index ;
+        v22 = index.constant <index.constant 1> : index.index ;
+        v23 = tensor.dim x_v0, v22 : index.index ;
+        v24 = index.mul v21, v23 : index.index ;
+        v25 = index.constant <index.constant 8> : index.index ;
+        v26 = index.mul v24, v25 : index.index ;
+        v27 = index.to_integer v26 to builtin.integer i64;
+        v28 = onnx.cast v27 to builtin.fp32  {input_is_signed=true,result_is_signed=false};
+        reducemean4_out1_v29 = onnx.div v19, v28 : tensor.ranked <1x1x1 : builtin.fp32 > !10;
+        onnx.return div1_out1_v12, reducemean3_out1_v18, reducemean4_out1_v29
+    }
+}
+
+outlined_attributes:
+!0 = [builtin_given_names = builtin.given_names [x]]
+!1 = [builtin_given_names = builtin.given_names [reducemean1_out1]]
+!2 = [builtin_given_names = builtin.given_names [sub1_out1]]
+!3 = [builtin_given_names = builtin.given_names [pow1_out1]]
+!4 = [builtin_given_names = builtin.given_names [reducemean2_out1]]
+!5 = [builtin_given_names = builtin.given_names [constant2_out1]]
+!6 = [builtin_given_names = builtin.given_names [add1_out1]]
+!7 = [builtin_given_names = builtin.given_names [sqrt1_out1]]
+!8 = [builtin_given_names = builtin.given_names [div1_out1]]
+!9 = [builtin_given_names = builtin.given_names [reducemean3_out1]]
+!10 = [builtin_given_names = builtin.given_names [reducemean4_out1]]

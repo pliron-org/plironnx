@@ -12,7 +12,9 @@ use pliron::{
     r#type::{Typed, TypedHandle},
     value::Value,
 };
-use pliron_common_dialects::index::ops::{IndexConstantOp, IndexDivUOp, IndexMulOp};
+use pliron_common_dialects::index::ops::{
+    IndexAddOp, IndexConstantOp, IndexDivUOp, IndexMinUOp, IndexMulOp,
+};
 use pliron_tensor::{
     memref::{
         ops::SliceParam,
@@ -39,7 +41,7 @@ fn tensor_shape(ctx: &Context, tensor: Value) -> Shape {
 }
 
 /// Generate `index.constant value` and return its result.
-fn gen_index_constant(ctx: &mut Context, ins: &mut dyn Inserter, value: usize) -> Value {
+pub fn gen_index_constant(ctx: &mut Context, ins: &mut dyn Inserter, value: usize) -> Value {
     let op = IndexConstantOp::new(ctx, value);
     ins.append_op(ctx, &op);
     op.get_result(ctx)
@@ -48,6 +50,34 @@ fn gen_index_constant(ctx: &mut Context, ins: &mut dyn Inserter, value: usize) -
 /// Generate `lhs * rhs` and return its result.
 fn gen_mul(ctx: &mut Context, ins: &mut dyn Inserter, lhs: Value, rhs: Value) -> Value {
     let op = IndexMulOp::new(ctx, lhs, rhs);
+    ins.append_op(ctx, &op);
+    op.get_result(ctx)
+}
+
+/// Generate `min(lhs, rhs)` and return its result.
+pub fn gen_min(ctx: &mut Context, ins: &mut dyn Inserter, lhs: Value, rhs: Value) -> Value {
+    let op = IndexMinUOp::new(ctx, lhs, rhs);
+    ins.append_op(ctx, &op);
+    op.get_result(ctx)
+}
+
+/// Generate code for `dividend / divisor`, rounded up, and return its value.
+/// `divisor` must not be 0.
+pub fn gen_div_ceil(
+    ctx: &mut Context,
+    ins: &mut dyn Inserter,
+    dividend: Value,
+    divisor: usize,
+) -> Value {
+    if divisor == 1 {
+        return dividend;
+    }
+    let round_up = gen_index_constant(ctx, ins, divisor - 1);
+    let sum = IndexAddOp::new(ctx, dividend, round_up);
+    ins.append_op(ctx, &sum);
+    let sum = sum.get_result(ctx);
+    let divisor = gen_index_constant(ctx, ins, divisor);
+    let op = IndexDivUOp::new(ctx, sum, divisor);
     ins.append_op(ctx, &op);
     op.get_result(ctx)
 }
@@ -200,6 +230,11 @@ impl DimSizeProduct {
             static_factor: size,
             dynamic_dims: vec![],
         }
+    }
+
+    /// The static value of `self`.
+    pub fn static_value(&self) -> Option<usize> {
+        self.dynamic_dims.is_empty().then_some(self.static_factor)
     }
 
     /// Generate code to realize `self` and return its value.
