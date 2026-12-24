@@ -1,0 +1,15 @@
+builtin.module @onnx_module 
+{
+  ^block1v1():
+    builtin.func @model: builtin.function <() -> (tensor.ranked <5 : builtin.integer i64>)> 
+    {
+      ^entry_block2v1():
+        v0 = onnx.constant <builtin.integer <0: i64>> : builtin.integer i64;
+        v1 = onnx.constant <builtin.integer <2: i64>> : builtin.integer i64;
+        range1_out1_v2 = onnx.range v0, v1 : tensor.ranked <5 : builtin.integer i64> !0;
+        onnx.return range1_out1_v2
+    }
+}
+
+outlined_attributes:
+!0 = [builtin_given_names = builtin.given_names [range1_out1]]

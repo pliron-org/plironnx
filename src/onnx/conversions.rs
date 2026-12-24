@@ -9,7 +9,7 @@ use pliron::{
     attribute::boxed_attr_cast,
     builtin::{
         attr_interfaces::TypedAttrInterface,
-        attributes::{FPDoubleAttr, FPHalfAttr, FPSingleAttr, IntegerAttr},
+        attributes::{FPDoubleAttr, FPHalfAttr, FPSingleAttr, IntegerAttr, StringAttr},
         op_interfaces::{OneOpdInterface, OneResultInterface},
         ops::ConstantOp as BuiltinConstantOp,
         type_interfaces::FloatTypeInterface,
@@ -37,20 +37,27 @@ use pliron::{
     },
     value::Value,
 };
-use pliron_common_dialects::index::{
-    ops::{IndexAddOp, IndexConstantOp, IndexToIntegerOp, IntegerToIndexOp},
-    types::IndexType,
+use pliron_common_dialects::{
+    cf::ops::ForOp,
+    index::{
+        ops::{IndexAddOp, IndexConstantOp, IndexToIntegerOp, IntegerToIndexOp},
+        types::IndexType,
+    },
 };
 use pliron_llvm::{
-    attributes::{FastmathFlagsAttr, ICmpPredicateAttr, IntegerOverflowFlagsAttr},
+    attributes::{
+        FCmpPredicateAttr, FastmathFlagsAttr, ICmpPredicateAttr, IntegerOverflowFlagsAttr,
+    },
     op_interfaces::{
         BinArithOp, CastOpInterface, FastMathFlags, FloatBinArithOpWithFastMathFlags,
         IntBinArithOpWithOverflowFlag,
     },
     ops::{
-        AddOp as LLVMAddOp, FAddOp, FDivOp, FMulOp, FPExtOp, FPToSIOp, FPTruncOp, FSubOp, ICmpOp,
-        MulOp as LLVMMulOp, SDivOp, SExtOp, SIToFPOp, SelectOp, SubOp as LLVMSubOp,
+        AddOp as LLVMAddOp, CallIntrinsicOp, FAddOp, FCmpOp, FDivOp, FMulOp, FPExtOp, FPToSIOp,
+        FPTruncOp, FSubOp, ICmpOp, MulOp as LLVMMulOp, SDivOp, SExtOp, SIToFPOp, SelectOp,
+        SubOp as LLVMSubOp, TruncOp,
     },
+    types::FuncType,
 };
 use pliron_tensor::{
     memref::{
@@ -71,10 +78,11 @@ use pliron_tensor::{
             AddOp as TensorAddOp, BatchMatMulOp, BroadcastOp as TensorBroadcastOp,
             ConstantOp as TensorConstantOp, ConvOp as TensorConvOp, DivOp as TensorDivOp,
             ElementwiseCastOp, EmptyOp, ErfOp as TensorErfOp, ExpOp as TensorExpOp, ExtractOp,
-            GenerateOp, InsertSliceOp, LogOp as TensorLogOp, MatMulOp as TensorMatMulOp,
-            MaxOp as TensorMaxOp, MulOp as TensorMulOp, PoolOp as TensorPoolOp,
-            ReduceOp as TensorReduceOp, ReshapeOp as TensorReshapeOp, SplatOp,
-            SqrtOp as TensorSqrtOp, SubOp as TensorSubOp, TransposeOp as TensorTransposeOp,
+            ExtractSliceOp, GenerateOp, InsertSliceOp, LogOp as TensorLogOp,
+            MatMulOp as TensorMatMulOp, MaxOp as TensorMaxOp, MulOp as TensorMulOp,
+            PoolOp as TensorPoolOp, ReduceOp as TensorReduceOp, ReshapeOp as TensorReshapeOp,
+            SplatOp, SqrtOp as TensorSqrtOp, SubOp as TensorSubOp,
+            TransposeOp as TensorTransposeOp,
         },
         types::RankedTensorType,
     },
@@ -82,13 +90,15 @@ use pliron_tensor::{
 
 use crate::onnx::{
     dim_sizes::{
-        gen_broadcast_dim_size, gen_broadcast_dynamic_dim_sizes, gen_dim_size, gen_slice_sizes,
+        DimSizeProduct, gen_broadcast_dim_size, gen_broadcast_dynamic_dim_sizes, gen_dim_size,
+        gen_index_constant, gen_slice_sizes,
     },
     ops::{
-        AddOp, AveragePoolOp, BroadcastableBinaryOpInterface, CastOp, ConcatOp, ConstantOp, ConvOp,
-        DivOp, ErfOp, ExpOp, FloatUnaryOpInterface, GatherOp, LogOp, MatMulOp, MaxPoolOp, MulOp,
-        PadsAttr, PoolOpInterface, ReduceMaxOp, ReduceOpInterface, ReduceSumOp, ReluOp, ReshapeOp,
-        SqrtOp, SubOp, TransposeOp, WindowOpInterface, matmul_shapes,
+        AddOp, AveragePoolOp, BroadcastableBinaryOpInterface, CastOp, CompareOpInterface, ConcatOp,
+        ConstantOp, ConvOp, CosOp, DivOp, EqualOp, ErfOp, ExpOp, FloatUnaryOpInterface, GatherOp,
+        GreaterOp, LogOp, MatMulOp, MaxPoolOp, MulOp, PadsAttr, PoolOpInterface, RangeOp,
+        ReduceMaxOp, ReduceOpInterface, ReduceSumOp, ReluOp, ReshapeOp, ScatterNDOp, SinOp, SqrtOp,
+        SubOp, TransposeOp, TriluOp, WhereOp, WindowOpInterface, matmul_shapes,
     },
     types::value_element_type,
 };
@@ -1184,6 +1194,736 @@ impl ToTensorDialect for MatMulOp {
         rewriter.replace_operation_with_values(ctx, self.get_operation(), vec![result]);
         Ok(())
     }
+}
+
+/// Lowers `onnx.sin` to a `tensor.generate` that calls `llvm.sin` on each element.
+///
+/// Also see [lower_elementwise].
+#[op_interface_impl]
+impl ToTensorDialect for SinOp {
+    fn rewrite(
+        &self,
+        ctx: &mut Context,
+        rewriter: &mut DialectConversionRewriter,
+        _operands_info: &OperandsInfo,
+    ) -> Result<()> {
+        lower_float_intrinsic(ctx, rewriter, self, "sin")
+    }
+}
+
+/// Lowers `onnx.cos` to a `tensor.generate` that calls `llvm.cos` on each element.
+///
+/// Also see [lower_elementwise].
+#[op_interface_impl]
+impl ToTensorDialect for CosOp {
+    fn rewrite(
+        &self,
+        ctx: &mut Context,
+        rewriter: &mut DialectConversionRewriter,
+        _operands_info: &OperandsInfo,
+    ) -> Result<()> {
+        lower_float_intrinsic(ctx, rewriter, self, "cos")
+    }
+}
+
+/// Lowers `onnx.equal` to a `tensor.generate` that compares each pair of elements
+/// with `llvm.fcmp <oeq>` or `llvm.icmp <eq>`.
+///
+/// Also see [lower_elementwise].
+///
+/// ```text
+/// %r = onnx.equal %a, %b : tensor<2x3xi1>   // %a: tensor<2x3xf32>, %b: tensor<3xf32>
+/// ```
+///
+/// becomes:
+///
+/// ```text
+/// %r = tensor.generate : tensor<2x3xi1> {
+///   ^entry(%i, %j):
+///     %x = tensor.extract %a[%i, %j]
+///     %y = tensor.extract %b[%j]
+///     %e = llvm.fcmp %x <oeq> %y
+///     tensor.yield %e
+/// }
+/// ```
+#[op_interface_impl]
+impl ToTensorDialect for EqualOp {
+    fn rewrite(
+        &self,
+        ctx: &mut Context,
+        rewriter: &mut DialectConversionRewriter,
+        _operands_info: &OperandsInfo,
+    ) -> Result<()> {
+        lower_compare(
+            ctx,
+            rewriter,
+            self,
+            (FCmpPredicateAttr::OEQ, ICmpPredicateAttr::EQ),
+        )
+    }
+}
+
+/// Lowers `onnx.greater` to a `tensor.generate` that compares each pair of elements
+/// with `llvm.fcmp <ogt>` or `llvm.icmp <sgt>`.
+///
+/// Also see [lower_elementwise] and [EqualOp].
+#[op_interface_impl]
+impl ToTensorDialect for GreaterOp {
+    fn rewrite(
+        &self,
+        ctx: &mut Context,
+        rewriter: &mut DialectConversionRewriter,
+        _operands_info: &OperandsInfo,
+    ) -> Result<()> {
+        lower_compare(
+            ctx,
+            rewriter,
+            self,
+            (FCmpPredicateAttr::OGT, ICmpPredicateAttr::SGT),
+        )
+    }
+}
+
+/// Lowers `onnx.where` to a `tensor.generate` that selects each element with
+/// `llvm.select`.
+///
+/// Also see [lower_elementwise].
+///
+/// ```text
+/// %r = onnx.where %c, %a, %s : tensor<2x3xf32>   // %c: tensor<2x1xi1>, %a: tensor<2x3xf32>, %s: f32
+/// ```
+///
+/// becomes:
+///
+/// ```text
+/// %r = tensor.generate : tensor<2x3xf32> {
+///   ^entry(%i, %j):
+///     %zero = index.constant 0
+///     %x = tensor.extract %c[%i, %zero]
+///     %y = tensor.extract %a[%i, %j]
+///     %e = llvm.select %x ? %y : %s
+///     tensor.yield %e
+/// }
+/// ```
+#[op_interface_impl]
+impl ToTensorDialect for WhereOp {
+    fn rewrite(
+        &self,
+        ctx: &mut Context,
+        rewriter: &mut DialectConversionRewriter,
+        _operands_info: &OperandsInfo,
+    ) -> Result<()> {
+        let operands = vec![self.condition(ctx), self.on_true(ctx), self.on_false(ctx)];
+        lower_elementwise(
+            ctx,
+            rewriter,
+            self,
+            operands,
+            |ctx, ins, _, _, elements| {
+                let op = SelectOp::new(ctx, elements[0], elements[1], elements[2]);
+                ins.append_op(ctx, &op);
+                op.get_result(ctx)
+            },
+            (),
+        )
+    }
+}
+
+/// Lowers `onnx.range` to a `tensor.generate` that computes `start + i * delta`
+/// at each position `i`.
+///
+/// ```text
+/// %r = onnx.range %start, %delta, %n : tensor<?xi64>
+/// ```
+///
+/// becomes:
+///
+/// ```text
+/// %r = tensor.generate %n : tensor<?xi64> {
+///   ^entry(%i):
+///     %i64 = index.to_integer %i
+///     %offset = llvm.mul %i64, %delta
+///     %e = llvm.add %start, %offset
+///     tensor.yield %e
+/// }
+/// ```
+#[op_interface_impl]
+impl ToTensorDialect for RangeOp {
+    fn rewrite(
+        &self,
+        ctx: &mut Context,
+        rewriter: &mut DialectConversionRewriter,
+        _operands_info: &OperandsInfo,
+    ) -> Result<()> {
+        let result_type = TypedHandle::<RankedTensorType>::from_handle(self.result_type(ctx), ctx)?;
+        let element_type = result_type.deref(ctx).element_type();
+        let operands = vec![self.start(ctx), self.delta(ctx)];
+        let dynamic_dims = self.size(ctx).into_iter().collect();
+        let result = gen_elementwise(
+            ctx,
+            rewriter,
+            (&operands, dynamic_dims, result_type),
+            |ctx, ins, &element_type, positions, elements| {
+                let position = gen_index_to_integer(ctx, ins, positions[0], element_type);
+                let offset = LLVMMulOp::new_with_overflow_flag(
+                    ctx,
+                    position,
+                    elements[1],
+                    IntegerOverflowFlagsAttr::default(),
+                );
+                ins.append_op(ctx, &offset);
+                let element = LLVMAddOp::new_with_overflow_flag(
+                    ctx,
+                    elements[0],
+                    offset.get_result(ctx),
+                    IntegerOverflowFlagsAttr::default(),
+                );
+                ins.append_op(ctx, &element);
+                element.get_result(ctx)
+            },
+            element_type,
+        );
+        rewriter.replace_operation_with_values(ctx, self.get_operation(), vec![result]);
+        Ok(())
+    }
+}
+
+/// Lowers `onnx.trilu` to a `tensor.generate` that:
+/// - retains element `input[b..., row, col]` if
+///   `col - row >= diagonal && upper` or
+///   `col - row <= diagonal && !upper`,
+/// - zeroes it otherwise.
+///
+/// ```text
+/// %r = onnx.trilu %t upper=true diagonal=1 : tensor<3x3xf32>
+/// ```
+///
+/// becomes:
+///
+/// ```text
+/// %zero = builtin.constant 0.0 : f32
+/// %diagonal = builtin.constant 1 : i64
+/// %r = tensor.generate : tensor<3x3xf32> {
+///   ^entry(%row, %col):
+///     %x = tensor.extract %t[%row, %col]
+///     %row64 = index.to_integer %row
+///     %col64 = index.to_integer %col
+///     %offset = llvm.sub %col64, %row64
+///     %keep = llvm.icmp %offset <sge> %diagonal
+///     %e = llvm.select %keep ? %x : %zero
+///     tensor.yield %e
+/// }
+/// ```
+#[op_interface_impl]
+impl ToTensorDialect for TriluOp {
+    fn rewrite(
+        &self,
+        ctx: &mut Context,
+        rewriter: &mut DialectConversionRewriter,
+        _operands_info: &OperandsInfo,
+    ) -> Result<()> {
+        let result_type = TypedHandle::<RankedTensorType>::from_handle(self.result_type(ctx), ctx)?;
+        let element_type = result_type.deref(ctx).element_type();
+        let input = self.get_operand(ctx);
+        let zero = zero_scalar(ctx, rewriter, element_type)?;
+        let i64_type = IntegerType::get(ctx, 64, Signedness::Signless);
+        let diagonal = BuiltinConstantOp::new(
+            ctx,
+            Box::new(IntegerAttr::new(
+                i64_type,
+                APInt::from_i64(self.diagonal(ctx), NonZero::new(64).expect("64 is not 0")),
+            )),
+        );
+        rewriter.append_op(ctx, &diagonal);
+        let predicate = if self.upper(ctx) {
+            ICmpPredicateAttr::SGE
+        } else {
+            ICmpPredicateAttr::SLE
+        };
+        let operands = [input, zero, diagonal.get_result(ctx)];
+        let result_shape = result_type.deref(ctx).shape().clone();
+        let dynamic_dims = gen_broadcast_dynamic_dim_sizes(ctx, rewriter, &result_shape, &[input]);
+        let result = gen_elementwise(
+            ctx,
+            rewriter,
+            (&operands, dynamic_dims, result_type),
+            |ctx, ins, (predicate, i64_type), positions, elements| {
+                let [row, col] = [positions.len() - 2, positions.len() - 1]
+                    .map(|dim| gen_index_to_integer(ctx, ins, positions[dim], (*i64_type).into()));
+                let offset = LLVMSubOp::new_with_overflow_flag(
+                    ctx,
+                    col,
+                    row,
+                    IntegerOverflowFlagsAttr::default(),
+                );
+                ins.append_op(ctx, &offset);
+                let keep = ICmpOp::new(ctx, predicate.clone(), offset.get_result(ctx), elements[2]);
+                ins.append_op(ctx, &keep);
+                let element = SelectOp::new(ctx, keep.get_result(ctx), elements[0], elements[1]);
+                ins.append_op(ctx, &element);
+                element.get_result(ctx)
+            },
+            (predicate, i64_type),
+        );
+        rewriter.replace_operation_with_values(ctx, self.get_operation(), vec![result]);
+        Ok(())
+    }
+}
+
+/// Lowers `onnx.scatter_nd` to reshapes followed by a `cf.for` loop:
+///
+/// - `indices` is reshaped to `[n, q]`,
+/// - `updates` is reshaped to `[n, 1, ..., 1, rest...]`, with `q - 1` ones,
+///
+/// where
+/// - `q` is the size of the last dimension of `indices`,
+/// - `n` is the product of `indices.shape[:-1]`, and
+/// - `rest` is `data.shape[q:]`.
+///
+/// ```text
+/// %r = onnx.scatter_nd %data, %indices, %updates : tensor<4x5xf32>
+///     // %indices: tensor<2x1xi64>, %updates: tensor<2x5xf32>
+/// ```
+///
+/// becomes:
+///
+/// ```text
+/// %r = cf.for %k = 0 to 2 step 1 iter_args(%dest = %data) {
+///     %index = tensor.extract %indices[%k, 0]
+///     %position = <normalized %index, as in onnx.gather>
+///     %update = tensor.extract_slice %updates[%k, 0] [1, 5] [1, 1]
+///     %next = tensor.insert_slice %update into %dest [%position, 0] [1, 5] [1, 1]
+///     cf.yield %next
+/// }
+/// ```
+#[op_interface_impl]
+impl ToTensorDialect for ScatterNDOp {
+    fn rewrite(
+        &self,
+        ctx: &mut Context,
+        rewriter: &mut DialectConversionRewriter,
+        _operands_info: &OperandsInfo,
+    ) -> Result<()> {
+        let (data, indices, updates) = (self.data(ctx), self.indices(ctx), self.updates(ctx));
+        let shape_of = |ctx: &Context, value: Value| {
+            ranked_tensor_type(ctx, value)
+                .expect("onnx.scatter_nd operands are ranked tensors")
+                .deref(ctx)
+                .shape()
+                .clone()
+        };
+        let (data_shape, indices_shape) = (shape_of(ctx, data), shape_of(ctx, indices));
+        let Dimension::Static(depth) = indices_shape[indices_shape.rank() - 1] else {
+            unreachable!("the verifier checks that the index depth is static");
+        };
+        let num_batch_dims = indices_shape.rank() - 1;
+        let (index_type, element_type) = {
+            let indices_ty = ranked_tensor_type(ctx, indices).expect("indices are ranked");
+            let data_ty = ranked_tensor_type(ctx, data).expect("data is ranked");
+            (
+                indices_ty.deref(ctx).element_type(),
+                data_ty.deref(ctx).element_type(),
+            )
+        };
+
+        // The number of index positions, and the sizes of the data dimensions after `depth`.
+        let num_positions = DimSizeProduct::of_dims(ctx, indices, 0..num_batch_dims);
+        let num_positions_dim = num_positions
+            .static_value()
+            .map_or(Dimension::Dynamic, Dimension::Static);
+        let num_positions_value = num_positions.gen_value(ctx, rewriter);
+        let rest: Vec<SliceParam> = (depth..data_shape.rank())
+            .map(|dim| match data_shape[dim] {
+                Dimension::Static(size) => SliceParam::Static(size),
+                Dimension::Dynamic => SliceParam::Dynamic(gen_dim_size(ctx, rewriter, data, dim)),
+            })
+            .collect();
+        let dynamic_rest = rest.iter().filter_map(|size| match size {
+            SliceParam::Dynamic(size) => Some(*size),
+            SliceParam::Static(_) => None,
+        });
+        let dynamic_positions = num_positions
+            .static_value()
+            .is_none()
+            .then_some(num_positions_value);
+
+        // Reshape the indices to `[n, q]`, and the updates to `[n, 1, ..., 1, rest...]`.
+        let indices_type = RankedTensorType::get(
+            ctx,
+            index_type,
+            vec![num_positions_dim.clone(), Dimension::Static(depth)],
+        );
+        let indices = reshape_with(
+            ctx,
+            rewriter,
+            indices,
+            dynamic_positions.into_iter().collect(),
+            indices_type,
+        );
+        let updates_shape: Shape = std::iter::once(num_positions_dim)
+            .chain(vec![Dimension::Static(1); depth - 1])
+            .chain(data_shape[depth..].iter().cloned())
+            .collect();
+        let updates_type = RankedTensorType::get(ctx, element_type, updates_shape);
+        let updates = reshape_with(
+            ctx,
+            rewriter,
+            updates,
+            dynamic_positions.into_iter().chain(dynamic_rest).collect(),
+            updates_type,
+        );
+
+        // The sizes of the indexed data dimensions, for negative indices.
+        let i64_type = IntegerType::get(ctx, 64, Signedness::Signless);
+        let indexed_dim_sizes = (0..depth)
+            .map(|dim| {
+                let size = gen_dim_size(ctx, rewriter, data, dim);
+                gen_index_to_integer(ctx, rewriter, size, i64_type.into())
+            })
+            .collect();
+
+        struct State {
+            indices: Value,
+            index_type: TypeHandle,
+            updates: Value,
+            indexed_dim_sizes: Vec<Value>,
+            rest: Vec<SliceParam>,
+            i64_type: TypedHandle<IntegerType>,
+        }
+        let state = State {
+            indices,
+            index_type,
+            updates,
+            indexed_dim_sizes,
+            rest,
+            i64_type,
+        };
+        let lower_bound = gen_index_constant(ctx, rewriter, 0);
+        let step = gen_index_constant(ctx, rewriter, 1);
+        let op = ForOp::new(
+            ctx,
+            lower_bound,
+            num_positions_value,
+            step,
+            &[data],
+            |ctx, state, ins, position, dests| {
+                let depth = state.indexed_dim_sizes.len();
+                let mut offsets = Vec::with_capacity(depth + state.rest.len());
+                for (dim, &dim_size) in state.indexed_dim_sizes.iter().enumerate() {
+                    let dim = gen_index_constant(ctx, ins, dim);
+                    let index =
+                        ExtractOp::new(ctx, state.index_type, state.indices, vec![position, dim]);
+                    ins.append_op(ctx, &index);
+                    let index = gen_normalized_gather_index(
+                        ctx,
+                        ins,
+                        index.get_result(ctx),
+                        dim_size,
+                        state.i64_type,
+                    );
+                    offsets.push(SliceParam::Dynamic(index));
+                }
+                offsets.extend(vec![SliceParam::Static(0); state.rest.len()]);
+                let sizes: Vec<_> = vec![SliceParam::Static(1); depth]
+                    .into_iter()
+                    .chain(state.rest.iter().cloned())
+                    .collect();
+                let steps = vec![SliceParam::Static(1); sizes.len()];
+
+                let mut update_offsets = vec![SliceParam::Static(0); sizes.len()];
+                update_offsets[0] = SliceParam::Dynamic(position);
+                let update = ExtractSliceOp::new(
+                    ctx,
+                    state.updates,
+                    update_offsets,
+                    sizes.clone(),
+                    steps.clone(),
+                );
+                ins.append_op(ctx, &update);
+                let insert = InsertSliceOp::new(
+                    ctx,
+                    update.get_result(ctx),
+                    dests[0],
+                    offsets,
+                    sizes,
+                    steps,
+                );
+                ins.append_op(ctx, &insert);
+                vec![insert.get_result(ctx)]
+            },
+            state,
+        );
+        rewriter.append_op(ctx, &op);
+        let result = op.get_operation().deref(ctx).get_result(0);
+        rewriter.replace_operation_with_values(ctx, self.get_operation(), vec![result]);
+        Ok(())
+    }
+}
+
+/// Generate the element of a [lower_elementwise] result at one position:
+///
+/// `(ctx, inserter, state, position indices, operand elements at position) -> result element`
+type ElementBuilder<S> = fn(&mut Context, &mut dyn Inserter, &S, &[Value], &[Value]) -> Value;
+
+/// Lower the elementwise `op` on `operands` with ONNX broadcasting.
+///
+/// - tensor result: generate a `tensor.generate` (see [gen_elementwise]).
+/// - scalar result: apply `build_element` to the scalar operands.
+fn lower_elementwise<S>(
+    ctx: &mut Context,
+    rewriter: &mut DialectConversionRewriter,
+    op: &dyn Op,
+    operands: Vec<Value>,
+    build_element: ElementBuilder<S>,
+    state: S,
+) -> Result<()> {
+    let result_type = op.get_operation().deref(ctx).get_result(0).get_type(ctx);
+    let result = match TypedHandle::<RankedTensorType>::from_handle(result_type, ctx) {
+        Ok(result_type) => {
+            let result_shape = result_type.deref(ctx).shape().clone();
+            let tensors: Vec<_> = operands
+                .iter()
+                .copied()
+                .filter(|operand| ranked_tensor_type(ctx, *operand).is_some())
+                .collect();
+            let dynamic_dims =
+                gen_broadcast_dynamic_dim_sizes(ctx, rewriter, &result_shape, &tensors);
+            gen_elementwise(
+                ctx,
+                rewriter,
+                (&operands, dynamic_dims, result_type),
+                build_element,
+                state,
+            )
+        }
+        Err(_) => build_element(ctx, rewriter, &state, &[], &operands),
+    };
+    rewriter.replace_operation_with_values(ctx, op.get_operation(), vec![result]);
+    Ok(())
+}
+
+/// Generate a `tensor.generate` of `result_type` with `dynamic_dim_sizes`.
+///
+/// The element at position `p` is computed as `build_element(p, operands[p])`,
+/// where `operands[p]` reads each operand at `p` with ONNX broadcasting:
+/// - a scalar operand is used as it is,
+/// - a tensor operand of rank `k` is read at the last `k` indices of `p`,
+///   using `0` as the index for each static size 1 dimension.
+fn gen_elementwise<S>(
+    ctx: &mut Context,
+    rewriter: &mut DialectConversionRewriter,
+    (operands, dynamic_dim_sizes, result_type): (
+        &[Value],
+        Vec<Value>,
+        TypedHandle<RankedTensorType>,
+    ),
+    build_element: ElementBuilder<S>,
+    state: S,
+) -> Value {
+    /// Reader of one operand in the body.
+    enum OperandReader {
+        /// Scalar operand, used as it is at each position.
+        Scalar(Value),
+        /// Tensor operand, read with `tensor.extract`.
+        Tensor {
+            tensor: Value,
+            element_type: TypeHandle,
+            /// `tensor` dimension `d` is indexed with
+            ///
+            /// ```text
+            /// match index_dims[d] {
+            ///     Some(r) => position[r],
+            ///     None => 0,
+            /// }
+            /// ```
+            ///
+            /// where `position` holds the indices of the result position.
+            index_dims: Vec<Option<usize>>,
+        },
+    }
+
+    let result_rank = result_type.deref(ctx).rank();
+    let readers = operands
+        .iter()
+        .map(|&operand| match ranked_tensor_type(ctx, operand) {
+            Some(tensor_type) => {
+                let tensor_type = tensor_type.deref(ctx);
+                let leading = result_rank - tensor_type.rank();
+                OperandReader::Tensor {
+                    tensor: operand,
+                    element_type: tensor_type.element_type(),
+                    index_dims: tensor_type
+                        .shape()
+                        .iter()
+                        .enumerate()
+                        .map(|(dim, size)| {
+                            (!matches!(size, Dimension::Static(1))).then_some(leading + dim)
+                        })
+                        .collect(),
+                }
+            }
+            None => OperandReader::Scalar(operand),
+        })
+        .collect();
+
+    struct State<S> {
+        readers: Vec<OperandReader>,
+        build_element: ElementBuilder<S>,
+        state: S,
+    }
+    let op = GenerateOp::new(
+        ctx,
+        dynamic_dim_sizes,
+        result_type,
+        |ctx, state, ins, positions| {
+            let mut zero = None;
+            let elements: Vec<Value> = state
+                .readers
+                .iter()
+                .map(|reader| match reader {
+                    OperandReader::Scalar(scalar) => *scalar,
+                    OperandReader::Tensor {
+                        tensor,
+                        element_type,
+                        index_dims,
+                    } => {
+                        let indices = index_dims
+                            .iter()
+                            .map(|dim| match dim {
+                                Some(dim) => positions[*dim],
+                                None => {
+                                    *zero.get_or_insert_with(|| gen_index_constant(ctx, ins, 0))
+                                }
+                            })
+                            .collect();
+                        let extract = ExtractOp::new(ctx, *element_type, *tensor, indices);
+                        ins.append_op(ctx, &extract);
+                        extract.get_result(ctx)
+                    }
+                })
+                .collect();
+            (state.build_element)(ctx, ins, &state.state, &positions, &elements)
+        },
+        State {
+            readers,
+            build_element,
+            state,
+        },
+    );
+    rewriter.append_op(ctx, &op);
+    op.get_result(ctx)
+}
+
+/// Lower [`op`](CompareOpInterface) to
+/// - `llvm.fcmp <float_predicate>` for floats, and
+/// - `llvm.icmp <integer_predicate>` for integers.
+///
+/// Also see [lower_elementwise].
+fn lower_compare(
+    ctx: &mut Context,
+    rewriter: &mut DialectConversionRewriter,
+    op: &dyn CompareOpInterface,
+    predicates: (FCmpPredicateAttr, ICmpPredicateAttr),
+) -> Result<()> {
+    let operands = vec![op.lhs(ctx), op.rhs(ctx)];
+    lower_elementwise(
+        ctx,
+        rewriter,
+        op,
+        operands,
+        |ctx, ins, (float_predicate, integer_predicate), _, elements| {
+            let is_float =
+                type_impls::<dyn FloatTypeInterface>(&*elements[0].get_type(ctx).deref(ctx));
+            let compare = if is_float {
+                let op = FCmpOp::new(ctx, float_predicate.clone(), elements[0], elements[1]);
+                op.set_fast_math_flags(ctx, FastmathFlagsAttr::default());
+                op.get_operation()
+            } else {
+                ICmpOp::new(ctx, integer_predicate.clone(), elements[0], elements[1])
+                    .get_operation()
+            };
+            ins.append_operation(ctx, compare);
+            compare.deref(ctx).get_result(0)
+        },
+        predicates,
+    )
+}
+
+/// Lower elementwise float `op` to calls to `llvm.{intrinsic}.{f16,f32,f64}`.
+///
+/// Also see [lower_elementwise].
+fn lower_float_intrinsic(
+    ctx: &mut Context,
+    rewriter: &mut DialectConversionRewriter,
+    op: &dyn FloatUnaryOpInterface,
+    intrinsic: &'static str,
+) -> Result<()> {
+    let input = op.get_operand(ctx);
+    let element_type = value_element_type(ctx, input.get_type(ctx))
+        .expect("the verifier checks that the input has a float element type");
+    let suffix = {
+        let ty = element_type.deref(ctx);
+        if ty.is::<FP16Type>() {
+            "f16"
+        } else if ty.is::<FP32Type>() {
+            "f32"
+        } else if ty.is::<FP64Type>() {
+            "f64"
+        } else {
+            return Err(input_error_noloc!(OnnxToTensorErr::UnsupportedFloat(
+                element_type.disp(ctx).to_string()
+            )));
+        }
+    };
+    let name: StringAttr = format!("llvm.{intrinsic}.{suffix}").into();
+    let func_type = FuncType::get(ctx, element_type, vec![element_type], false);
+    lower_elementwise(
+        ctx,
+        rewriter,
+        op,
+        vec![input],
+        |ctx, ins, (name, func_type), _, elements| {
+            let call = CallIntrinsicOp::new(ctx, name.clone(), *func_type, vec![elements[0]]);
+            ins.append_op(ctx, &call);
+            call.get_operation().deref(ctx).get_result(0)
+        },
+        (name, func_type),
+    )
+}
+
+/// Generate `index` to integer `ty` conversion and return its result.
+fn gen_index_to_integer(
+    ctx: &mut Context,
+    ins: &mut dyn Inserter,
+    index: Value,
+    ty: TypeHandle,
+) -> Value {
+    let i64_type: TypeHandle = IntegerType::get(ctx, 64, Signedness::Signless).into();
+    let op = IndexToIntegerOp::new(ctx, index, i64_type);
+    ins.append_op(ctx, &op);
+    let value = op.get_result(ctx);
+    if ty == i64_type {
+        return value;
+    }
+    let trunc = TruncOp::new(ctx, value, ty);
+    ins.append_op(ctx, &trunc);
+    trunc.get_result(ctx)
+}
+
+/// Reshape `value` to `result_type` with `dynamic_dims` sizes.
+fn reshape_with(
+    ctx: &mut Context,
+    rewriter: &mut DialectConversionRewriter,
+    value: Value,
+    dynamic_dims: Vec<Value>,
+    result_type: TypedHandle<RankedTensorType>,
+) -> Value {
+    if ranked_tensor_type(ctx, value) == Some(result_type) {
+        return value;
+    }
+    let reshape = TensorReshapeOp::new(ctx, value, dynamic_dims, result_type);
+    rewriter.append_op(ctx, &reshape);
+    reshape.get_result(ctx)
 }
 
 impl DialectConversion for OnnxToTensor {

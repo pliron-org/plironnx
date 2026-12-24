@@ -1,0 +1,26 @@
+builtin.module @onnx_module 
+{
+  ^block1v1():
+    builtin.func @model: builtin.function <(tensor.ranked <2x4x4 : builtin.fp32 >) -> (tensor.ranked <2x4x4 : builtin.fp32 >)> 
+    {
+      ^entry_block2v1(x_v0: tensor.ranked <2x4x4 : builtin.fp32 >) !0:
+        v2 = builtin.constant <builtin.single 0> : builtin.fp32 ;
+        v3 = builtin.constant <builtin.integer <0: i64>> : builtin.integer i64;
+        trilu1_out1_v4 = tensor.generate  : tensor.ranked <2x4x4 : builtin.fp32 >
+        {
+          ^entry_block3v1(v5: index.index , v6: index.index , v7: index.index ):
+            v8 = tensor.extract x_v0[v5, v6, v7] : builtin.fp32 ;
+            v9 = index.to_integer v6 to builtin.integer i64;
+            v10 = index.to_integer v7 to builtin.integer i64;
+            v11 = llvm.sub v10, v9 <{nsw=false,nuw=false}>: builtin.integer i64;
+            v12 = llvm.icmp v11 <SGE> v3 : builtin.integer i1;
+            v13 = llvm.select  v12 ? v8 : v2 : builtin.fp32 ;
+            memref.yield v13
+        } !1;
+        onnx.return trilu1_out1_v4
+    }
+}
+
+outlined_attributes:
+!0 = [builtin_given_names = builtin.given_names [x]]
+!1 = [builtin_given_names = builtin.given_names [trilu1_out1]]

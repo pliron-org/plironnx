@@ -1,0 +1,14 @@
+builtin.module @onnx_module 
+{
+  ^block1v1():
+    builtin.func @model: builtin.function <(tensor.ranked <2x4x4 : builtin.fp32 >) -> (tensor.ranked <2x4x4 : builtin.fp32 >)> 
+    {
+      ^entry_block2v1(x_v0: tensor.ranked <2x4x4 : builtin.fp32 >) !0:
+        trilu1_out1_v1 = onnx.trilu x_v0 upper=true diagonal=0 : tensor.ranked <2x4x4 : builtin.fp32 > !1;
+        onnx.return trilu1_out1_v1
+    }
+}
+
+outlined_attributes:
+!0 = [builtin_given_names = builtin.given_names [x]]
+!1 = [builtin_given_names = builtin.given_names [trilu1_out1]]

@@ -91,7 +91,7 @@ builtin.module @onnx_module
 /// Check that Relu of tensors and of scalars gives `max(x, 0)` for each element:
 /// - NaN must give NaN
 /// - `-0.0` and `-inf` must give `+0.0`
-/// - signed integers must compare as signed values
+/// - signed integers must be compared as signed values
 #[test]
 fn relu_special_values() {
     let ir = r#"

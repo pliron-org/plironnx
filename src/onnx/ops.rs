@@ -15,15 +15,17 @@ use pliron::{
             ResultNOfType, SameOperandsAndResultType, SameOperandsType, SameResultsType,
         },
         type_interfaces::FloatTypeInterface,
-        types::IntegerType,
+        types::{IntegerType, Signedness},
     },
     common_traits::Verify,
     context::Context,
     derive::{op_interface, op_interface_impl, pliron_attr, pliron_op},
     dict_key,
+    irfmt::printers::{enclosed, iter_with_sep},
+    location::Location,
     op::{Op, op_cast},
     operation::Operation,
-    printable::Printable,
+    printable::{ListSeparator, Printable},
     result::Result,
     r#type::{TypeHandle, Typed, TypedHandle, type_impls},
     value::Value,
@@ -45,9 +47,10 @@ use pliron_tensor::{
     },
 };
 
-use crate::onnx::types::{value_element_type, value_shape};
+use crate::onnx::types::{is_scalar_type, value_element_type, value_shape};
 
-/// ONNX constant or initializer with a typed tensor or scalar value attribute.
+/// Define a tensor or scalar constant with a typed value attribute, from an ONNX constant
+/// or initializer.
 ///
 /// ### Result(s):
 ///
@@ -114,6 +117,7 @@ impl Verify for ConstantOp {
         let loc = self.loc(ctx);
         let result_type = self.result_type(ctx);
 
+        // Check that the value attribute is present, and implements `TypedAttrInterface`.
         let Some(value) = self.get_attr_onnx_constant_value(ctx) else {
             return verify_err!(loc, ConstantOpVerifyErr::MissingValue);
         };
@@ -124,6 +128,7 @@ impl Verify for ConstantOp {
             );
         };
 
+        // The type of the value must equal the result type.
         if typed_value.get_type(ctx) != result_type {
             return verify_err!(
                 loc,
@@ -270,6 +275,8 @@ impl Verify for ReluOp {
         let loc = self.loc(ctx);
         let operand_type = self.get_operand(ctx).get_type(ctx);
         let result_type = self.result_type(ctx);
+
+        // The result type must equal the operand type.
         if operand_type != result_type {
             return verify_err!(
                 loc,
@@ -279,6 +286,8 @@ impl Verify for ReluOp {
                 }
             );
         }
+
+        // The operand must be a tensor or a scalar.
         if value_element_type(ctx, operand_type).is_none() {
             return verify_err!(
                 loc,
@@ -314,6 +323,8 @@ pub trait FloatUnaryOpInterface:
         Self: Sized,
     {
         let loc = op.loc(ctx);
+
+        // The operand must be a tensor or a scalar of a float type.
         let operand_type = op.get_operation().deref(ctx).get_operand(0).get_type(ctx);
         let is_float = value_element_type(ctx, operand_type)
             .is_some_and(|ty| type_impls::<dyn FloatTypeInterface>(&*ty.deref(ctx)));
@@ -426,7 +437,7 @@ pub struct SqrtOp;
 ///
 /// | result | description |
 /// |-----|-------|
-/// | `result` | `erf(x)` for each element `x` of `input`. |
+/// | `result` | Gauss error function of each `input` element. |
 #[pliron_op(
     name = "onnx.erf",
     format = "$0 ` : ` type($0)",
@@ -441,6 +452,62 @@ pub struct SqrtOp;
     verifier = "succ",
 )]
 pub struct ErfOp;
+
+/// Elementwise sine, as defined by ONNX `Sin`.
+///
+/// ### Operand(s):
+///
+/// | operand | description |
+/// |-----|-------|
+/// | `input` | Float type tensor or scalar, in radians. |
+///
+/// ### Result(s):
+///
+/// | result | description |
+/// |-----|-------|
+/// | `result` | Sine of each `input` element. |
+#[pliron_op(
+    name = "onnx.sin",
+    format = "$0 ` : ` type($0)",
+    interfaces = [
+        OneOpdInterface,
+        OneResultInterface,
+        SameOperandsType,
+        SameResultsType,
+        SameOperandsAndResultType,
+        FloatUnaryOpInterface,
+    ],
+    verifier = "succ",
+)]
+pub struct SinOp;
+
+/// Elementwise cosine, as defined by ONNX `Cos`.
+///
+/// ### Operand(s):
+///
+/// | operand | description |
+/// |-----|-------|
+/// | `input` | Float type tensor or scalar, in radians. |
+///
+/// ### Result(s):
+///
+/// | result | description |
+/// |-----|-------|
+/// | `result` | Cosine of each `input` element. |
+#[pliron_op(
+    name = "onnx.cos",
+    format = "$0 ` : ` type($0)",
+    interfaces = [
+        OneOpdInterface,
+        OneResultInterface,
+        SameOperandsType,
+        SameResultsType,
+        SameOperandsAndResultType,
+        FloatUnaryOpInterface,
+    ],
+    verifier = "succ",
+)]
+pub struct CosOp;
 
 dict_key!(
     /// Attribute key for the [ReductionDimsAttr] of a [ReduceOpInterface] op.
@@ -462,8 +529,6 @@ pub enum ReduceOpVerifyErr {
     MissingKeepdims,
     #[error("The dims {dims:?} must be strictly increasing dimensions of the rank {rank} input")]
     InvalidDims { dims: Vec<usize>, rank: usize },
-    #[error("The input and the result element types are different: {input} and {result}")]
-    ElementTypeMismatch { input: String, result: String },
     #[error(
         "The reduction gives the result shape <{expected}>, but the result has the shape <{got}>"
     )]
@@ -541,6 +606,7 @@ pub trait ReduceOpInterface:
     {
         let loc = op.loc(ctx);
         let op_ref = op.get_operation().deref(ctx);
+        // Ensure that the reduced dims and `keepdims` attributes are present.
         let Some(ReductionDimsAttr(reduced_dims)) = op_ref
             .attributes
             .get::<ReductionDimsAttr>(&ATTR_KEY_REDUCE_DIMS)
@@ -560,6 +626,7 @@ pub trait ReduceOpInterface:
         let result_ty = tensor_type(op_ref.get_result(0));
         let (input_ty, result_ty) = (input_ty.deref(ctx), result_ty.deref(ctx));
 
+        // The reduced dims must be strictly increasing dimensions of the input.
         let rank = input_ty.rank();
         let increasing = reduced_dims.windows(2).all(|pair| pair[0] < pair[1]);
         if !increasing || reduced_dims.last().is_some_and(|&last| last >= rank) {
@@ -572,16 +639,15 @@ pub trait ReduceOpInterface:
             );
         }
 
-        if input_ty.element_type() != result_ty.element_type() {
-            return verify_err!(
-                loc,
-                ReduceOpVerifyErr::ElementTypeMismatch {
-                    input: input_ty.element_type().disp(ctx).to_string(),
-                    result: result_ty.element_type().disp(ctx).to_string(),
-                }
-            );
-        }
+        // The result's element type must equal the input's element type.
+        verify_element_type(
+            ctx,
+            (&loc, "result"),
+            op_ref.get_result(0),
+            input_ty.element_type(),
+        )?;
 
+        // The result shape must be compatible with the reduced input shape.
         let expected = onnx_reduced_shape(input_ty.shape(), reduced_dims, keepdims);
         if !expected.is_compatible(result_ty.shape()) {
             return verify_err!(
@@ -598,8 +664,8 @@ pub trait ReduceOpInterface:
 
 /// Maximum of the elements over `reduced_dims`, as defined by ONNX `ReduceMax`.
 ///
-/// - Unsigned integers compare as unsigned values.
-/// - Signed and signless integers compare as signed values.
+/// - Unsigned integers are compared as unsigned values.
+/// - Signed and signless integers are compared as signed values.
 /// - Floats follow IEEE 754-2019 `maximum`:
 ///   - a NaN gives NaN
 ///   - `-0.0` is less than `+0.0`.
@@ -717,8 +783,7 @@ impl ReduceSumOp {
     interfaces = [
         NOpdsInterface<2>,
         OneResultInterface,
-        OperandNOfType<0, RankedTensorType>,
-        OperandNOfType<1, RankedTensorType>,
+        AllOperandsOfType<RankedTensorType>,
         ResultNOfType<0, RankedTensorType>,
     ],
 )]
@@ -734,14 +799,6 @@ pub enum MatMulOpVerifyErr {
         "The operands of onnx.matmul give the result shape <{expected}>, but the result has the shape <{got}>"
     )]
     ResultShapeMismatch { expected: Shape, got: Shape },
-    #[error(
-        "The operand and result element types of onnx.matmul are different: {lhs}, {rhs} and {result}"
-    )]
-    ElementTypeMismatch {
-        lhs: String,
-        rhs: String,
-        result: String,
-    },
 }
 
 impl MatMulOp {
@@ -776,9 +833,12 @@ impl Verify for MatMulOp {
         let (lhs_ty, rhs_ty, result_ty) =
             (lhs_ty.deref(ctx), rhs_ty.deref(ctx), result_ty.deref(ctx));
 
+        // The operands must have rank 1 or more.
         if lhs_ty.rank() == 0 || rhs_ty.rank() == 0 {
             return verify_err!(loc, MatMulOpVerifyErr::ScalarOperand);
         }
+        // The operand shapes must have a matrix product, with a shape compatible with the result
+        // shape.
         let expected = matmul_shapes(lhs_ty.shape(), rhs_ty.shape())
             .ok_or_else(|| {
                 verify_error!(
@@ -800,18 +860,10 @@ impl Verify for MatMulOp {
             );
         }
 
+        // The left and right operands and the result must all have the same element type.
         let element_type = lhs_ty.element_type();
-        if rhs_ty.element_type() != element_type || result_ty.element_type() != element_type {
-            return verify_err!(
-                loc,
-                MatMulOpVerifyErr::ElementTypeMismatch {
-                    lhs: element_type.disp(ctx).to_string(),
-                    rhs: rhs_ty.element_type().disp(ctx).to_string(),
-                    result: result_ty.element_type().disp(ctx).to_string(),
-                }
-            );
-        }
-        Ok(())
+        verify_element_type(ctx, (&loc, "right operand"), self.rhs(ctx), element_type)?;
+        verify_element_type(ctx, (&loc, "result"), self.get_result(ctx), element_type)
     }
 }
 
@@ -938,6 +990,7 @@ impl Verify for CastOp {
         let operand_type = self.get_operand(ctx).get_type(ctx);
         let result_type = self.result_type(ctx);
 
+        // The operand and the result must be tensors or scalars of the same shape.
         let shape_of = |ty: TypeHandle| {
             value_shape(ctx, ty).ok_or_else(|| {
                 verify_error!(
@@ -1142,10 +1195,14 @@ impl ConcatOp {
 impl Verify for ConcatOp {
     fn verify(&self, ctx: &Context) -> Result<()> {
         let loc = self.loc(ctx);
+
+        // Check that the concatenated dimension attribute is present.
         let Some(ConcatDimAttr(concat_dim)) = self.get_attr_onnx_concat_dim(ctx).map(|dim| *dim)
         else {
             return verify_err!(loc, ConcatOpVerifyErr::MissingDim);
         };
+
+        // The element type of each input must equal the result's element type.
         let result_ty = self.result_type(ctx);
         let input_tys: Vec<_> = self
             .inputs(ctx)
@@ -1158,6 +1215,9 @@ impl Verify for ConcatOp {
         {
             return verify_err!(loc, ConcatOpVerifyErr::ElementTypeMismatch);
         }
+
+        // The inputs must be concatenable along `concat_dim`, to a shape compatible with the
+        // result shape.
         let shapes: Vec<_> = input_tys
             .iter()
             .map(|ty| value_shape(ctx, *ty).expect("onnx.concat operands must be ranked"))
@@ -1229,7 +1289,7 @@ pub enum GatherOpVerifyErr {
     ResultShapeMismatch { expected: Shape, got: Shape },
 }
 
-/// Slices of `data` selected by `indices` along `gather_dim`, as defined by ONNX `Gather`.
+/// Select slices of `data` by `indices` along `gather_dim`, as defined by ONNX `Gather`.
 ///
 /// ```text
 /// result[i..., j..., k...] = data[i..., indices[j...], k...]
@@ -1308,10 +1368,14 @@ impl GatherOp {
 impl Verify for GatherOp {
     fn verify(&self, ctx: &Context) -> Result<()> {
         let loc = self.loc(ctx);
+
+        // Check that the indexed dimension attribute is present.
         let Some(GatherDimAttr(gather_dim)) = self.get_attr_onnx_gather_dim(ctx).map(|dim| *dim)
         else {
             return verify_err!(loc, GatherOpVerifyErr::MissingDim);
         };
+
+        // The indices must be signless i32 or i64 integers.
         let indices_ty = self.indices(ctx).get_type(ctx);
         let has_valid_indices = value_element_type(ctx, indices_ty).is_some_and(|ty| {
             ty.deref(ctx)
@@ -1324,12 +1388,16 @@ impl Verify for GatherOp {
                 GatherOpVerifyErr::InvalidIndices(indices_ty.disp(ctx).to_string())
             );
         }
+
+        // The result's element type must equal the data's element type.
         let data_ty = self.data(ctx).get_type(ctx);
         let result_ty = self.result_type(ctx);
         if value_element_type(ctx, data_ty) != value_element_type(ctx, result_ty) {
             return verify_err!(loc, GatherOpVerifyErr::ElementTypeMismatch);
         }
 
+        // The data must have the indexed dimension, and the result shape must be compatible with
+        // the gathered shape.
         let data = value_shape(ctx, data_ty).expect("onnx.gather data must be ranked");
         let indices = value_shape(ctx, indices_ty).expect("the indices have an element type");
         let Some(expected) = gather_shape(&data, &indices, gather_dim) else {
@@ -1530,6 +1598,8 @@ pub trait WindowOpInterface: OneResultInterface + OperandNOfType<0, RankedTensor
             .expect("Operation does not implement WindowOpInterface");
         let input_ty = op.input(ctx).get_type(ctx);
         let result_ty = op.result_type(ctx);
+
+        // The input and the result must be tensors or scalars.
         let (Some(input_shape), Some(result_shape)) =
             (value_shape(ctx, input_ty), value_shape(ctx, result_ty))
         else {
@@ -1542,6 +1612,8 @@ pub trait WindowOpInterface: OneResultInterface + OperandNOfType<0, RankedTensor
                 }
             );
         };
+
+        // The input must have rank 3 or more.
         if input_shape.rank() < 3 {
             return verify_err!(
                 loc,
@@ -1552,6 +1624,8 @@ pub trait WindowOpInterface: OneResultInterface + OperandNOfType<0, RankedTensor
                 }
             );
         }
+
+        // The result's rank must equal the input's rank.
         if result_shape.rank() != input_shape.rank() {
             return verify_err!(
                 loc,
@@ -1563,10 +1637,13 @@ pub trait WindowOpInterface: OneResultInterface + OperandNOfType<0, RankedTensor
                 }
             );
         }
+
+        // The result's element type must equal the input's element type.
         if value_element_type(ctx, input_ty) != value_element_type(ctx, result_ty) {
             return verify_err!(loc, WindowOpVerifyErr::ElementTypeMismatch { op: op_name });
         }
 
+        // Check that the window parameters and padding attributes are present.
         let attributes = &op.get_operation().deref(ctx).attributes;
         let Some(params) = attributes
             .get::<WindowParamsAttr>(&ATTR_KEY_WINDOW_PARAMS)
@@ -1589,7 +1666,11 @@ pub trait WindowOpInterface: OneResultInterface + OperandNOfType<0, RankedTensor
                 }
             );
         };
+        // The window shape of the op must be valid.
         op.verify_window_shape(ctx)?;
+
+        // Each window parameter must have one element per spatial dimension.
+        // Strides, dilations and window sizes must not be 0.
         let window_shape = op.window_shape(ctx);
         let spatial_rank = input_shape.rank() - 2;
         let lengths = [
@@ -1624,7 +1705,7 @@ pub trait WindowOpInterface: OneResultInterface + OperandNOfType<0, RankedTensor
             }
         }
 
-        // The batch dimension.
+        // The result's batch size must be compatible with the input's batch size.
         let (got, expected) = (&result_shape[0], &input_shape[0]);
         if !got.is_compatible(expected) {
             return verify_err!(
@@ -1637,7 +1718,9 @@ pub trait WindowOpInterface: OneResultInterface + OperandNOfType<0, RankedTensor
                 }
             );
         }
-        // The spatial dimensions.
+
+        // Each spatial dimension size of the result must equal the window count of the padded
+        // input dimension.
         let padded = pads.padded_shape(&input_shape[2..]);
         let Some(expected) =
             window_counts(&padded, &window_shape, &params.strides, &params.dilations)
@@ -1961,6 +2044,8 @@ impl WindowOpInterface for AveragePoolOp {
 impl Verify for AveragePoolOp {
     fn verify(&self, ctx: &Context) -> Result<()> {
         let loc = self.loc(ctx);
+
+        // The input must have float elements.
         let input_ty = self.input(ctx).get_type(ctx);
         let is_float = value_element_type(ctx, input_ty)
             .is_some_and(|ty| type_impls::<dyn FloatTypeInterface>(&*ty.deref(ctx)));
@@ -1970,6 +2055,9 @@ impl Verify for AveragePoolOp {
                 AveragePoolOpVerifyErr::NotFloat(input_ty.disp(ctx).to_string())
             );
         }
+
+        // Check that the counted pads attribute is present, and that each counted pad is at most
+        // the matching pad.
         let Some(counted) = self.get_attr_onnx_counted_pads(ctx) else {
             return verify_err!(loc, AveragePoolOpVerifyErr::MissingCountedPads);
         };
@@ -2055,6 +2143,7 @@ impl ConvOp {
 #[op_interface_impl]
 impl WindowOpInterface for ConvOp {
     fn verify_window_shape(&self, ctx: &Context) -> Result<()> {
+        // The filter's rank must equal the input's rank.
         let input_rank = value_shape(ctx, self.input(ctx).get_type(ctx)).map_or(0, |s| s.rank());
         let filter_rank = value_shape(ctx, self.filter(ctx).get_type(ctx)).map_or(0, |s| s.rank());
         if filter_rank != input_rank {
@@ -2082,6 +2171,7 @@ impl Verify for ConvOp {
     fn verify(&self, ctx: &Context) -> Result<()> {
         let loc = self.loc(ctx);
         let op = self.get_opid().to_string();
+        // Check that the convolution parameters attribute is present, with a group of 1 or more.
         let Some(params) = self.get_attr_onnx_conv_params(ctx).map(|p| p.clone()) else {
             return verify_err!(
                 loc,
@@ -2094,6 +2184,8 @@ impl Verify for ConvOp {
         if params.group == 0 {
             return verify_err!(loc, WindowOpVerifyErr::ZeroParam { op, param: "group" });
         }
+
+        // The filter's element type must equal the input's element type.
         let filter_ty = self.filter(ctx).get_type(ctx);
         let input_ty = self.input(ctx).get_type(ctx);
         if value_element_type(ctx, filter_ty) != value_element_type(ctx, input_ty) {
@@ -2118,8 +2210,10 @@ impl Verify for ConvOp {
             Ok(())
         };
 
-        // The output channels.
+        // The result's channel count must be compatible with the filter's output channel count.
         check_dim("result dimension 1", &result[1], &filter[0])?;
+
+        // The filter's output channel count must be a multiple of the group.
         if let Dimension::Static(channels) = filter[0]
             && channels % params.group != 0
         {
@@ -2132,12 +2226,657 @@ impl Verify for ConvOp {
                 }
             );
         }
-        // The input channels.
+
+        // The input's channel count must be compatible with `filter[1] * group`, where
+        // `filter[1]` is the filter's input channel count per group.
         let input_channels = match filter[1] {
             Dimension::Static(group_channels) => Dimension::Static(group_channels * params.group),
             Dimension::Dynamic => Dimension::Dynamic,
         };
         check_dim("input dimension 1", &input[1], &input_channels)
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum BroadcastVerifyErr {
+    #[error("{0} is not a valid operand or result type for an elementwise operation")]
+    UnsupportedType(String),
+    #[error("The operand shapes {0} cannot be broadcast")]
+    IncompatibleShapes(String),
+    #[error(
+        "The operands give the broadcast shape <{expected}>, but the result has the shape <{got}>"
+    )]
+    ResultShapeMismatch { expected: Shape, got: Shape },
+    #[error("The result is a scalar, so the operands must be scalars, but one has the type {0}")]
+    TensorOperandOfScalar(String),
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ElementTypeVerifyErr {
+    #[error("The {what} must have the element type {expected}, but it has {got}")]
+    Mismatch {
+        what: String,
+        expected: String,
+        got: String,
+    },
+}
+
+/// Check that `op`'s
+/// - operands and result are tensors or scalars
+/// - result is a scalar only when all its operands are scalars
+/// - result shape is [compatible](Shape::is_compatible) with the broadcast shape of its
+///   operands.
+fn verify_broadcast(op: &dyn Op, ctx: &Context) -> Result<()> {
+    let loc = op.loc(ctx);
+    let op_ref = op.get_operation().deref(ctx);
+    // The operands and the result must be tensors or scalars.
+    let shape_of = |value: Value| -> Result<Shape> {
+        let ty = value.get_type(ctx);
+        value_shape(ctx, ty).ok_or_else(|| {
+            verify_error!(
+                loc.clone(),
+                BroadcastVerifyErr::UnsupportedType(ty.disp(ctx).to_string())
+            )
+        })
+    };
+    let operand_shapes = op_ref
+        .operands()
+        .map(shape_of)
+        .collect::<Result<Vec<_>>>()?;
+    let result = op_ref.get_result(0);
+    let result_shape = shape_of(result)?;
+
+    // The result must be a scalar only when all the operands are scalars.
+    let is_tensor = |value: Value| {
+        TypedHandle::<RankedTensorType>::from_handle(value.get_type(ctx), ctx).is_ok()
+    };
+    if !is_tensor(result)
+        && let Some(tensor) = op_ref.operands().find(|&operand| is_tensor(operand))
+    {
+        return verify_err!(
+            loc,
+            BroadcastVerifyErr::TensorOperandOfScalar(tensor.get_type(ctx).disp(ctx).to_string())
+        );
+    }
+
+    // The result shape must be compatible with the broadcast shape of the operands.
+    let broadcast = operand_shapes
+        .iter()
+        .try_fold(Shape::default(), |shape, operand| {
+            broadcast_shapes(&shape, operand)
+        })
+        .ok_or_else(|| {
+            let shapes = iter_with_sep(
+                operand_shapes.iter().map(|shape| enclosed("<", ">", shape)),
+                ListSeparator::CharSpace(','),
+            )
+            .disp(ctx)
+            .to_string();
+            verify_error!(loc.clone(), BroadcastVerifyErr::IncompatibleShapes(shapes))
+        })?;
+    if !broadcast.is_compatible(&result_shape) {
+        return verify_err!(
+            loc,
+            BroadcastVerifyErr::ResultShapeMismatch {
+                expected: broadcast,
+                got: result_shape,
+            }
+        );
+    }
+    Ok(())
+}
+
+/// Check that `value`'s element type is `expected`.
+fn verify_element_type(
+    ctx: &Context,
+    (loc, what): (&Location, &str),
+    value: Value,
+    expected: TypeHandle,
+) -> Result<()> {
+    let got = value_element_type(ctx, value.get_type(ctx));
+    if got != Some(expected) {
+        return verify_err!(
+            loc.clone(),
+            ElementTypeVerifyErr::Mismatch {
+                what: what.to_string(),
+                expected: expected.disp(ctx).to_string(),
+                got: value.get_type(ctx).disp(ctx).to_string(),
+            }
+        );
+    }
+    Ok(())
+}
+
+/// Elementwise comparisons with ONNX broadcasting.
+#[op_interface]
+pub trait CompareOpInterface: NOpdsInterface<2> + OneResultInterface {
+    /// Create a new comparison of `lhs` and `rhs`.
+    ///
+    /// `result_type` must be
+    /// - an `i1` scalar, if both operands are scalars, or
+    /// - a [RankedTensorType] of `i1`s, otherwise.
+    fn new(ctx: &mut Context, lhs: Value, rhs: Value, result_type: TypeHandle) -> Self
+    where
+        Self: Sized,
+    {
+        Operation::new_op::<Self>(ctx, vec![result_type], vec![lhs, rhs], vec![], 0)
+    }
+
+    /// The left operand.
+    fn lhs(&self, ctx: &Context) -> Value {
+        self.get_operation().deref(ctx).get_operand(0)
+    }
+
+    /// The right operand.
+    fn rhs(&self, ctx: &Context) -> Value {
+        self.get_operation().deref(ctx).get_operand(1)
+    }
+
+    /// Check the broadcast, operand element type equality and result element type.
+    fn verify(op: &dyn Op, ctx: &Context) -> Result<()>
+    where
+        Self: Sized,
+    {
+        // Verify broadcast of operand and result shapes.
+        verify_broadcast(op, ctx)?;
+        let loc = op.loc(ctx);
+
+        // The right operand's element type must equal the left operand's element type.
+        let op_ref = op.get_operation().deref(ctx);
+        let (lhs, rhs) = (op_ref.get_operand(0), op_ref.get_operand(1));
+        let lhs_type = value_element_type(ctx, lhs.get_type(ctx))
+            .expect("verify_broadcast checks that the operands have element types");
+        verify_element_type(ctx, (&loc, "right operand"), rhs, lhs_type)?;
+
+        // The result must have `i1` elements.
+        verify_element_type(
+            ctx,
+            (&loc, "result"),
+            op_ref.get_result(0),
+            IntegerType::get(ctx, 1, Signedness::Signless).into(),
+        )
+    }
+}
+
+/// Elementwise equality with ONNX broadcasting, as defined by ONNX `Equal`.
+///
+/// ### Operand(s):
+///
+/// | operand | description |
+/// |-----|-------|
+/// | `lhs` | The left tensor or scalar. |
+/// | `rhs` | The right tensor or scalar. |
+///
+/// ### Result(s):
+///
+/// | result | description |
+/// |-----|-------|
+/// | `result` | `lhs == rhs` as `i1` elements. |
+#[pliron_op(
+    name = "onnx.equal",
+    format = "operands(CharSpace(`,`)) ` : ` type($0)",
+    interfaces = [NOpdsInterface<2>, OneResultInterface, CompareOpInterface],
+    verifier = "succ",
+)]
+pub struct EqualOp;
+
+/// Elementwise `lhs > rhs` with ONNX broadcasting, as defined by ONNX `Greater`.
+///
+/// Integers are compared as signed values.
+///
+/// ### Operand(s):
+///
+/// | operand | description |
+/// |-----|-------|
+/// | `lhs` | The left tensor or scalar. |
+/// | `rhs` | The right tensor or scalar. |
+///
+/// ### Result(s):
+///
+/// | result | description |
+/// |-----|-------|
+/// | `result` | `lhs > rhs` as `i1` elements. |
+#[pliron_op(
+    name = "onnx.greater",
+    format = "operands(CharSpace(`,`)) ` : ` type($0)",
+    interfaces = [NOpdsInterface<2>, OneResultInterface, CompareOpInterface],
+    verifier = "succ",
+)]
+pub struct GreaterOp;
+
+/// Elementwise selection with ONNX broadcasting, as defined by ONNX `Where`.
+///
+/// ### Operand(s):
+///
+/// | operand | description |
+/// |-----|-------|
+/// | `condition` | Tensor or scalar of `i1` elements. |
+/// | `on_true` | Tensor or scalar. |
+/// | `on_false` | Tensor or scalar. |
+///
+/// ### Result(s):
+///
+/// | result | description |
+/// |-----|-------|
+/// | `result` | Elements from `on_true` or `on_false`, selected by `condition`. |
+#[pliron_op(
+    name = "onnx.where",
+    format = "operands(CharSpace(`,`)) ` : ` type($0)",
+    interfaces = [NOpdsInterface<3>, OneResultInterface],
+)]
+pub struct WhereOp;
+
+impl WhereOp {
+    /// Create a new [WhereOp]: elementwise selection from two operands.
+    pub fn new(
+        ctx: &mut Context,
+        condition: Value,
+        on_true: Value,
+        on_false: Value,
+        result_type: TypeHandle,
+    ) -> Self {
+        Operation::new_op::<Self>(
+            ctx,
+            vec![result_type],
+            vec![condition, on_true, on_false],
+            vec![],
+            0,
+        )
+    }
+
+    /// Get the `condition` operand.
+    pub fn condition(&self, ctx: &Context) -> Value {
+        self.get_operation().deref(ctx).get_operand(0)
+    }
+
+    /// Get the `on_true` operand, whose elements at `true` positions of `condition` are selected.
+    pub fn on_true(&self, ctx: &Context) -> Value {
+        self.get_operation().deref(ctx).get_operand(1)
+    }
+
+    /// Get the `on_false` operand, whose elements at `false` positions of `condition` are
+    /// selected.
+    pub fn on_false(&self, ctx: &Context) -> Value {
+        self.get_operation().deref(ctx).get_operand(2)
+    }
+}
+
+impl Verify for WhereOp {
+    fn verify(&self, ctx: &Context) -> Result<()> {
+        // Verify broadcast of operand and result shapes.
+        verify_broadcast(self, ctx)?;
+
+        // The condition must have `i1` elements.
+        let loc = self.loc(ctx);
+        let condition = self.condition(ctx);
+        verify_element_type(
+            ctx,
+            (&loc, "condition"),
+            condition,
+            IntegerType::get(ctx, 1, Signedness::Signless).into(),
+        )?;
+
+        // The element types of the true and false operands must equal the result's element type.
+        let element_type = value_element_type(ctx, self.result_type(ctx))
+            .expect("verify_broadcast checks that the result has an element type");
+        verify_element_type(ctx, (&loc, "true operand"), self.on_true(ctx), element_type)?;
+        verify_element_type(
+            ctx,
+            (&loc, "false operand"),
+            self.on_false(ctx),
+            element_type,
+        )
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum RangeOpVerifyErr {
+    #[error("onnx.range must have a result of rank 1, but it has the type {0}")]
+    ResultNotRank1(String),
+    #[error("onnx.range must have integer elements, but it has {0}")]
+    NotInteger(String),
+    #[error("The {what} of onnx.range must be a scalar, but it has the type {ty}")]
+    NotScalar { what: &'static str, ty: String },
+    #[error("onnx.range needs one size operand for a dynamic result, and none for a static one")]
+    SizeOperand,
+}
+
+/// Generate a rank 1 tensor with the element at position `i` being `start + i * delta`,
+/// as defined by ONNX `Range`.
+///
+/// The number of elements is
+/// - the static size of the result, or
+/// - the `size` operand, when the result has a dynamic size.
+///
+/// ### Operand(s):
+///
+/// | operand | description |
+/// |-----|-------|
+/// | `start` | The first element, an integer scalar. |
+/// | `delta` | The difference between consecutive elements. |
+/// | `size` | The number of elements (only when the result is dynamic). |
+///
+/// ### Result(s):
+///
+/// | result | description |
+/// |-----|-------|
+/// | `result` | A rank 1 tensor. |
+#[pliron_op(
+    name = "onnx.range",
+    format = "operands(CharSpace(`,`)) ` : ` type($0)",
+    interfaces = [
+        AtLeastNOpdsInterface<2>,
+        OneResultInterface,
+        ResultNOfType<0, RankedTensorType>,
+    ],
+)]
+pub struct RangeOp;
+
+impl RangeOp {
+    /// Create a new [RangeOp].
+    ///
+    /// `size` must be given exactly when `result_type` has a dynamic dimension size.
+    pub fn new(
+        ctx: &mut Context,
+        start: Value,
+        delta: Value,
+        size: Option<Value>,
+        result_type: TypedHandle<RankedTensorType>,
+    ) -> Self {
+        let mut operands = vec![start, delta];
+        operands.extend(size);
+        Operation::new_op::<Self>(ctx, vec![result_type.into()], operands, vec![], 0)
+    }
+
+    /// Get the first element.
+    pub fn start(&self, ctx: &Context) -> Value {
+        self.get_operation().deref(ctx).get_operand(0)
+    }
+
+    /// Get the difference between consecutive elements.
+    pub fn delta(&self, ctx: &Context) -> Value {
+        self.get_operation().deref(ctx).get_operand(1)
+    }
+
+    /// Get the number of elements of a dynamic result.
+    pub fn size(&self, ctx: &Context) -> Option<Value> {
+        self.get_operation().deref(ctx).operands().nth(2)
+    }
+}
+
+impl Verify for RangeOp {
+    fn verify(&self, ctx: &Context) -> Result<()> {
+        let loc = self.loc(ctx);
+
+        // The result must be a rank 1 tensor.
+        let result_ty = self.result_type(ctx);
+        let Some(shape) = value_shape(ctx, result_ty).filter(|shape| shape.rank() == 1) else {
+            return verify_err!(
+                loc,
+                RangeOpVerifyErr::ResultNotRank1(result_ty.disp(ctx).to_string())
+            );
+        };
+
+        // Its elements must be integers.
+        let element_type =
+            value_element_type(ctx, result_ty).expect("a ranked tensor result has an element type");
+        if !element_type.deref(ctx).is::<IntegerType>() {
+            return verify_err!(
+                loc,
+                RangeOpVerifyErr::NotInteger(element_type.disp(ctx).to_string())
+            );
+        }
+
+        // `start` and `delta` must be scalars of the result's element type.
+        for (what, value) in [("start", self.start(ctx)), ("delta", self.delta(ctx))] {
+            let ty = value.get_type(ctx);
+            if !is_scalar_type(&*ty.deref(ctx)) {
+                return verify_err!(
+                    loc,
+                    RangeOpVerifyErr::NotScalar {
+                        what,
+                        ty: ty.disp(ctx).to_string(),
+                    }
+                );
+            }
+            verify_element_type(ctx, (&loc, what), value, element_type)?;
+        }
+
+        // A `size` operand must be present exactly when the result size is dynamic.
+        let is_dynamic = matches!(shape[0], Dimension::Dynamic);
+        let num_operands = self.get_operation().deref(ctx).get_num_operands();
+        if num_operands != 2 + usize::from(is_dynamic) {
+            return verify_err!(loc, RangeOpVerifyErr::SizeOperand);
+        }
+        Ok(())
+    }
+}
+
+/// Diagonal offset of a [TriluOp].
+#[pliron_attr(name = "onnx.trilu_diagonal", format = "$0", verifier = "succ")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub struct TriluDiagonalAttr(pub i64);
+
+#[derive(Debug, thiserror::Error)]
+pub enum TriluOpVerifyErr {
+    #[error("onnx.trilu must have upper and diagonal attributes")]
+    MissingAttr,
+    #[error("onnx.trilu needs an input of rank 2 or more, but it has the shape <{0}>")]
+    RankTooLow(Shape),
+}
+
+/// Zero out one side of a diagonal of each matrix `input[b..., :, :]`, as defined by
+/// ONNX `Trilu`.
+///
+/// Element `input[b..., row, col]` is retained if `col - row >= diagonal && upper` or
+/// `col - row <= diagonal && !upper`. It is zeroed otherwise.
+///
+/// ### Operand(s):
+///
+/// | operand | description |
+/// |-----|-------|
+/// | `input` | Tensor with rank >= 2. |
+///
+/// ### Result(s):
+///
+/// | result | description |
+/// |-----|-------|
+/// | `result` | The triangular part, with the type of `input`. |
+#[pliron_op(
+    name = "onnx.trilu",
+    format = "$0 ` upper=` attr($onnx_trilu_upper, $BoolAttr) ` diagonal=` attr($onnx_trilu_diagonal, $TriluDiagonalAttr) ` : ` type($0)",
+    interfaces = [
+        OneOpdInterface,
+        OneResultInterface,
+        SameOperandsType,
+        SameResultsType,
+        SameOperandsAndResultType,
+        OperandNOfType<0, RankedTensorType>,
+    ],
+    attributes = (onnx_trilu_upper: BoolAttr, onnx_trilu_diagonal: TriluDiagonalAttr),
+)]
+pub struct TriluOp;
+
+impl TriluOp {
+    /// Create a new [TriluOp]. The result type is set to `input`'s type.
+    pub fn new(ctx: &mut Context, input: Value, upper: bool, diagonal: i64) -> Self {
+        let result_type = input.get_type(ctx);
+        let op = Operation::new_op::<Self>(ctx, vec![result_type], vec![input], vec![], 0);
+        op.set_attr_onnx_trilu_upper(ctx, BoolAttr::new(upper));
+        op.set_attr_onnx_trilu_diagonal(ctx, TriluDiagonalAttr(diagonal));
+        op
+    }
+
+    /// Is the upper triangle retained (i.e., the lower triangle zeroed)?
+    pub fn upper(&self, ctx: &Context) -> bool {
+        self.get_attr_onnx_trilu_upper(ctx)
+            .expect("onnx.trilu must have an upper attribute")
+            .clone()
+            .into()
+    }
+
+    /// Get the diagonal offset.
+    pub fn diagonal(&self, ctx: &Context) -> i64 {
+        self.get_attr_onnx_trilu_diagonal(ctx)
+            .expect("onnx.trilu must have a diagonal attribute")
+            .0
+    }
+}
+
+impl Verify for TriluOp {
+    fn verify(&self, ctx: &Context) -> Result<()> {
+        let loc = self.loc(ctx);
+
+        // Check that the upper and diagonal attributes are present.
+        if self.get_attr_onnx_trilu_upper(ctx).is_none()
+            || self.get_attr_onnx_trilu_diagonal(ctx).is_none()
+        {
+            return verify_err!(loc, TriluOpVerifyErr::MissingAttr);
+        }
+
+        // Check that input's rank >= 2.
+        let shape = value_shape(ctx, self.get_operand(ctx).get_type(ctx))
+            .expect("the input is a ranked tensor");
+        if shape.rank() < 2 {
+            return verify_err!(loc, TriluOpVerifyErr::RankTooLow(shape));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ScatterNDOpVerifyErr {
+    #[error("onnx.scatter_nd must have the type of its data as its result type")]
+    ResultTypeMismatch,
+    #[error(
+        "onnx.scatter_nd indices of shape <{indices}> need a static last dimension \
+         of size 1 to the rank of the data shape <{data}>"
+    )]
+    InvalidIndexDepth { data: Shape, indices: Shape },
+    #[error(
+        "onnx.scatter_nd needs updates of the shape <{expected}>, but they have the shape <{got}>"
+    )]
+    UpdatesShapeMismatch { expected: Shape, got: Shape },
+    #[error("onnx.scatter_nd updates must have the element type of the data")]
+    ElementTypeMismatch,
+}
+
+/// Replace slices of a copy of `data` by `updates`, as defined by ONNX `ScatterND`
+/// without a reduction:
+///
+/// ```text
+/// result = data
+/// result[indices[k...]] = updates[k...]   for each position k... of indices.shape[:-1]
+/// ```
+///
+/// The last dimension of `indices`, of size `q`, holds the indices of the first `q`
+/// dimensions of `data`.
+///
+/// A negative index is relative to the end of its dimension.
+/// The result is undefined if two positions have the same index.
+///
+/// ### Operand(s):
+///
+/// | operand | description |
+/// |-----|-------|
+/// | `data` | The ranked tensor to update. |
+/// | `indices` | Ranked tensor of signless i64 integers, with rank >= 1. |
+/// | `updates` | Slices of shape `indices.shape[:-1] ++ data.shape[q:]`. |
+///
+/// ### Result(s):
+///
+/// | result | description |
+/// |-----|-------|
+/// | `result` | The updated tensor. |
+#[pliron_op(
+    name = "onnx.scatter_nd",
+    format = "operands(CharSpace(`,`)) ` : ` type($0)",
+    interfaces = [
+        NOpdsInterface<3>,
+        OneResultInterface,
+        AllOperandsOfType<RankedTensorType>,
+        ResultNOfType<0, RankedTensorType>,
+    ],
+)]
+pub struct ScatterNDOp;
+
+impl ScatterNDOp {
+    /// Create a new [ScatterNDOp]. The result type is set to `data`'s type.
+    pub fn new(ctx: &mut Context, data: Value, indices: Value, updates: Value) -> Self {
+        let result_type = data.get_type(ctx);
+        Operation::new_op::<Self>(
+            ctx,
+            vec![result_type],
+            vec![data, indices, updates],
+            vec![],
+            0,
+        )
+    }
+
+    /// Get the tensor to update.
+    pub fn data(&self, ctx: &Context) -> Value {
+        self.get_operation().deref(ctx).get_operand(0)
+    }
+
+    /// Get the indices.
+    pub fn indices(&self, ctx: &Context) -> Value {
+        self.get_operation().deref(ctx).get_operand(1)
+    }
+
+    /// Get the updates.
+    pub fn updates(&self, ctx: &Context) -> Value {
+        self.get_operation().deref(ctx).get_operand(2)
+    }
+}
+
+impl Verify for ScatterNDOp {
+    fn verify(&self, ctx: &Context) -> Result<()> {
+        let loc = self.loc(ctx);
+
+        // The result type must equal the type of the data.
+        let data_ty = self.data(ctx).get_type(ctx);
+        if self.result_type(ctx) != data_ty {
+            return verify_err!(loc, ScatterNDOpVerifyErr::ResultTypeMismatch);
+        }
+
+        // The indices must be signless i64 integers.
+        let indices_ty = self.indices(ctx).get_type(ctx);
+        let i64_type = IntegerType::get(ctx, 64, Signedness::Signless).into();
+        verify_element_type(ctx, (&loc, "indices"), self.indices(ctx), i64_type)?;
+
+        // The last dimension size of the indices must be static, from 1 to the rank of the data.
+        let shape = |ty| value_shape(ctx, ty).expect("the operands are ranked tensors");
+        let (data, indices) = (shape(data_ty), shape(indices_ty));
+        let depth = match indices.last() {
+            Some(&Dimension::Static(depth)) if (1..=data.rank()).contains(&depth) => depth,
+            _ => {
+                return verify_err!(
+                    loc,
+                    ScatterNDOpVerifyErr::InvalidIndexDepth { data, indices }
+                );
+            }
+        };
+
+        // The updates' shape must be compatible with `indices.shape[:-1] ++ data.shape[depth:]`.
+        let updates_ty = self.updates(ctx).get_type(ctx);
+        let expected: Shape = indices[..indices.rank() - 1]
+            .iter()
+            .chain(&data[depth..])
+            .cloned()
+            .collect();
+        let got = shape(updates_ty);
+        if !expected.is_compatible(&got) {
+            return verify_err!(
+                loc,
+                ScatterNDOpVerifyErr::UpdatesShapeMismatch { expected, got }
+            );
+        }
+
+        // The updates' element type must equal the data's element type.
+        if value_element_type(ctx, updates_ty) != value_element_type(ctx, data_ty) {
+            return verify_err!(loc, ScatterNDOpVerifyErr::ElementTypeMismatch);
+        }
+        Ok(())
     }
 }
 
@@ -2210,6 +2949,7 @@ pub trait BroadcastableBinaryOpInterface: NOpdsInterface<2> + OneResultInterface
         };
         let result_ty = op.result_type(ctx);
 
+        // Operands and the result must be tensors or scalars.
         let shape_of = |ty: TypeHandle| -> Result<Shape> {
             value_shape(ctx, ty).ok_or_else(|| {
                 verify_error!(
@@ -2221,6 +2961,7 @@ pub trait BroadcastableBinaryOpInterface: NOpdsInterface<2> + OneResultInterface
         let (lhs_shape, rhs_shape, result_shape) =
             (shape_of(lhs_ty)?, shape_of(rhs_ty)?, shape_of(result_ty)?);
 
+        // Operand shapes must broadcast to a shape compatible with the result shape.
         let broadcast = broadcast_shapes(&lhs_shape, &rhs_shape).ok_or_else(|| {
             verify_error!(
                 loc.clone(),
@@ -2241,6 +2982,7 @@ pub trait BroadcastableBinaryOpInterface: NOpdsInterface<2> + OneResultInterface
             );
         }
 
+        // Operands and the result must all have the same element type.
         let element_types = [lhs_ty, rhs_ty, result_ty].map(|ty| value_element_type(ctx, ty));
         if element_types[0] != element_types[1] || element_types[1] != element_types[2] {
             let disp = |ty: Option<TypeHandle>| {

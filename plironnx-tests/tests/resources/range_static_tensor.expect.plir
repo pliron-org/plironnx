@@ -1,0 +1,22 @@
+builtin.module @onnx_module 
+{
+  ^block1v1():
+    builtin.func @model: builtin.function <() -> (tensor.ranked <5 : builtin.integer i64>)> 
+    {
+      ^entry_block2v1():
+        v3 = builtin.constant <builtin.integer <0: i64>> : builtin.integer i64;
+        v4 = builtin.constant <builtin.integer <2: i64>> : builtin.integer i64;
+        range1_out1_v5 = tensor.generate  : tensor.ranked <5 : builtin.integer i64>
+        {
+          ^entry_block3v1(v6: index.index ):
+            v7 = index.to_integer v6 to builtin.integer i64;
+            v8 = llvm.mul v7, v4 <{nsw=false,nuw=false}>: builtin.integer i64;
+            v9 = llvm.add v3, v8 <{nsw=false,nuw=false}>: builtin.integer i64;
+            memref.yield v9
+        } !0;
+        onnx.return range1_out1_v5
+    }
+}
+
+outlined_attributes:
+!0 = [builtin_given_names = builtin.given_names [range1_out1]]

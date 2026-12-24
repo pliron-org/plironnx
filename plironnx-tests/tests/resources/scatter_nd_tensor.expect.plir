@@ -1,0 +1,35 @@
+builtin.module @onnx_module 
+{
+  ^block1v1():
+    builtin.func @model: builtin.function <(tensor.ranked <8 : builtin.fp32 >, tensor.ranked <4 : builtin.fp32 >) -> (tensor.ranked <8 : builtin.fp32 >)> 
+    {
+      ^entry_block2v1(data_v0: tensor.ranked <8 : builtin.fp32 >, updates_v1: tensor.ranked <4 : builtin.fp32 >) !0:
+        constant1_out1_v4 = tensor.constant <tensor.ranked <4x1 : builtin.integer i64> = [4, 3, 1, 7]> : tensor.ranked <4x1 : builtin.integer i64> !1;
+        v5 = index.constant <index.constant 4> : index.index ;
+        v22 = builtin.constant <builtin.integer <8: i64>> : builtin.integer i64;
+        v8 = index.constant <index.constant 0> : index.index ;
+        v9 = index.constant <index.constant 1> : index.index ;
+        scatternd1_out1_v10 = cf.for v8 to v5 step v9 (data_v0) 
+        {
+          ^entry_block3v1(iv_v11: index.index , data_v12: tensor.ranked <8 : builtin.fp32 >) !2:
+            v13 = index.constant <index.constant 0> : index.index ;
+            v14 = tensor.extract constant1_out1_v4[iv_v11, v13] : builtin.integer i64;
+            v15 = builtin.constant <builtin.integer <0: i64>> : builtin.integer i64;
+            v16 = llvm.icmp v14 <SLT> v15 : builtin.integer i1;
+            v17 = llvm.add v14, v22 <{nsw=false,nuw=false}>: builtin.integer i64;
+            v18 = llvm.select  v16 ? v17 : v14 : builtin.integer i64;
+            v19 = index.from_integer v18 : index.index ;
+            v20 = tensor.extract_slice updates_v1 [iv_v11] [1] [1] : tensor.ranked <1 : builtin.fp32 >;
+            v21 = tensor.insert_slice v20 into data_v12 [v19] [1] [1] : tensor.ranked <8 : builtin.fp32 >;
+            cf.yield v21
+        }
+ !3;
+        onnx.return scatternd1_out1_v10
+    }
+}
+
+outlined_attributes:
+!0 = [builtin_given_names = builtin.given_names [data, updates]]
+!1 = [builtin_given_names = builtin.given_names [constant1_out1]]
+!2 = [builtin_given_names = builtin.given_names [iv, data]]
+!3 = [builtin_given_names = builtin.given_names [scatternd1_out1]]

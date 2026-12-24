@@ -1,0 +1,135 @@
+builtin.module @onnx_module 
+{
+  ^block1v1():
+    llvm.func @model: llvm.func <llvm.void (llvm.struct <{ llvm.ptr (0), llvm.ptr (0), builtin.integer i64, llvm.array [2 x builtin.integer i64], llvm.array [2 x builtin.integer i64] } : Unpacked>, llvm.struct <{ llvm.ptr (0), llvm.ptr (0), builtin.integer i64, llvm.array [2 x builtin.integer i64], llvm.array [2 x builtin.integer i64] } : Unpacked>, llvm.struct <{ llvm.ptr (0), llvm.ptr (0), builtin.integer i64, llvm.array [2 x builtin.integer i64], llvm.array [2 x builtin.integer i64] } : Unpacked>, llvm.ptr (0)) variadic = false>
+      [] 
+    {
+      ^entry_block2v1(condition_v0: llvm.struct <{ llvm.ptr (0), llvm.ptr (0), builtin.integer i64, llvm.array [2 x builtin.integer i64], llvm.array [2 x builtin.integer i64] } : Unpacked>, x_v1: llvm.struct <{ llvm.ptr (0), llvm.ptr (0), builtin.integer i64, llvm.array [2 x builtin.integer i64], llvm.array [2 x builtin.integer i64] } : Unpacked>, y_v2: llvm.struct <{ llvm.ptr (0), llvm.ptr (0), builtin.integer i64, llvm.array [2 x builtin.integer i64], llvm.array [2 x builtin.integer i64] } : Unpacked>, v11: llvm.ptr (0)) !0:
+        v123 = llvm.constant <builtin.integer <2: i64>> : builtin.integer i64;
+        v124 = llvm.constant <builtin.integer <2: i64>> : builtin.integer i64;
+        v126 = llvm.constant <builtin.integer <1: i64>> : builtin.integer i64;
+        v125 = llvm.constant <builtin.integer <2: i64>> : builtin.integer i64;
+        v120 = llvm.constant <builtin.integer <4: i64>> : builtin.integer i64;
+        v23 = llvm.zero : llvm.ptr (0);
+        v24 = llvm.gep <builtin.fp32 > (v23)[Constant(1)] : llvm.ptr (0);
+        v25 = llvm.ptrtoint v24 to builtin.integer i64;
+        v27 = llvm.mul v25, v120 <{nsw=false,nuw=false}>: builtin.integer i64;
+        v28 = llvm.call @malloc (v27) : llvm.func <llvm.ptr (0)(builtin.integer i64) variadic = false>;
+        v122 = llvm.constant <builtin.integer <0: i64>> : builtin.integer i64;
+        v30 = llvm.undef : llvm.struct <{ llvm.ptr (0), llvm.ptr (0), builtin.integer i64, llvm.array [2 x builtin.integer i64], llvm.array [2 x builtin.integer i64] } : Unpacked>;
+        v31 = llvm.insert_value v30[0], v28 : llvm.struct <{ llvm.ptr (0), llvm.ptr (0), builtin.integer i64, llvm.array [2 x builtin.integer i64], llvm.array [2 x builtin.integer i64] } : Unpacked>;
+        v32 = llvm.insert_value v31[1], v28 : llvm.struct <{ llvm.ptr (0), llvm.ptr (0), builtin.integer i64, llvm.array [2 x builtin.integer i64], llvm.array [2 x builtin.integer i64] } : Unpacked>;
+        v34 = llvm.insert_value v32[2], v122 : llvm.struct <{ llvm.ptr (0), llvm.ptr (0), builtin.integer i64, llvm.array [2 x builtin.integer i64], llvm.array [2 x builtin.integer i64] } : Unpacked>;
+        v35 = llvm.undef : llvm.array [2 x builtin.integer i64];
+        v37 = llvm.insert_value v35[0], v123 : llvm.array [2 x builtin.integer i64];
+        v39 = llvm.insert_value v37[1], v124 : llvm.array [2 x builtin.integer i64];
+        v40 = llvm.insert_value v34[3], v39 : llvm.struct <{ llvm.ptr (0), llvm.ptr (0), builtin.integer i64, llvm.array [2 x builtin.integer i64], llvm.array [2 x builtin.integer i64] } : Unpacked>;
+        v41 = llvm.undef : llvm.array [2 x builtin.integer i64];
+        v43 = llvm.insert_value v41[0], v125 : llvm.array [2 x builtin.integer i64];
+        v45 = llvm.insert_value v43[1], v126 : llvm.array [2 x builtin.integer i64];
+        where1_out1_v46 = llvm.insert_value v40[4], v45 : llvm.struct <{ llvm.ptr (0), llvm.ptr (0), builtin.integer i64, llvm.array [2 x builtin.integer i64], llvm.array [2 x builtin.integer i64] } : Unpacked> !1;
+        v47 = llvm.extract_value where1_out1_v46[3] : llvm.array [2 x builtin.integer i64];
+        v48 = llvm.extract_value v47[0] : builtin.integer i64;
+        v50 = llvm.extract_value v47[1] : builtin.integer i64;
+        v129 = llvm.constant <builtin.integer <0: i64>> : builtin.integer i64;
+        v130 = llvm.constant <builtin.integer <1: i64>> : builtin.integer i64;
+        llvm.br ^for_op_header_block9v1(v129)
+
+      ^for_op_header_block9v1(v152: builtin.integer i64):
+        v153 = llvm.icmp v152 <ULT> v48 : builtin.integer i1;
+        llvm.cond_br if v153 ^entry_block5v1(v152) else ^entry_split_block8v1()
+
+      ^entry_block5v1(iv_v132: builtin.integer i64) !2:
+        llvm.br ^for_op_header_block7v1(v129)
+
+      ^for_op_header_block7v1(v149: builtin.integer i64):
+        v150 = llvm.icmp v149 <ULT> v50 : builtin.integer i1;
+        llvm.cond_br if v150 ^entry_block4v3(v149) else ^entry_split_block6v1()
+
+      ^entry_block4v3(iv_v131: builtin.integer i64) !3:
+        llvm.br ^entry_block3v3(iv_v132, iv_v131)
+
+      ^entry_block3v3(v54: builtin.integer i64, v55: builtin.integer i64):
+        v56 = llvm.extract_value condition_v0[1] : llvm.ptr (0);
+        v57 = llvm.extract_value condition_v0[4] : llvm.array [2 x builtin.integer i64];
+        v58 = llvm.extract_value v57[0] : builtin.integer i64;
+        v60 = llvm.extract_value v57[1] : builtin.integer i64;
+        v62 = llvm.extract_value condition_v0[2] : builtin.integer i64;
+        v133 = llvm.mul v54, v58 <{nsw=false,nuw=false}>: builtin.integer i64;
+        v134 = llvm.add v62, v133 <{nsw=false,nuw=false}>: builtin.integer i64;
+        v135 = llvm.mul v55, v60 <{nsw=false,nuw=false}>: builtin.integer i64;
+        v136 = llvm.add v134, v135 <{nsw=false,nuw=false}>: builtin.integer i64;
+        v69 = llvm.gep <builtin.integer i1> (v56, v136)[OperandIdx(1)] : llvm.ptr (0);
+        v70 = llvm.load v69  : builtin.integer i1;
+        v71 = llvm.extract_value x_v1[1] : llvm.ptr (0);
+        v72 = llvm.extract_value x_v1[4] : llvm.array [2 x builtin.integer i64];
+        v73 = llvm.extract_value v72[0] : builtin.integer i64;
+        v75 = llvm.extract_value v72[1] : builtin.integer i64;
+        v77 = llvm.extract_value x_v1[2] : builtin.integer i64;
+        v137 = llvm.mul v54, v73 <{nsw=false,nuw=false}>: builtin.integer i64;
+        v138 = llvm.add v77, v137 <{nsw=false,nuw=false}>: builtin.integer i64;
+        v139 = llvm.mul v55, v75 <{nsw=false,nuw=false}>: builtin.integer i64;
+        v140 = llvm.add v138, v139 <{nsw=false,nuw=false}>: builtin.integer i64;
+        v84 = llvm.gep <builtin.fp32 > (v71, v140)[OperandIdx(1)] : llvm.ptr (0);
+        v85 = llvm.load v84  : builtin.fp32 ;
+        v86 = llvm.extract_value y_v2[1] : llvm.ptr (0);
+        v87 = llvm.extract_value y_v2[4] : llvm.array [2 x builtin.integer i64];
+        v88 = llvm.extract_value v87[0] : builtin.integer i64;
+        v90 = llvm.extract_value v87[1] : builtin.integer i64;
+        v92 = llvm.extract_value y_v2[2] : builtin.integer i64;
+        v141 = llvm.mul v54, v88 <{nsw=false,nuw=false}>: builtin.integer i64;
+        v142 = llvm.add v92, v141 <{nsw=false,nuw=false}>: builtin.integer i64;
+        v143 = llvm.mul v55, v90 <{nsw=false,nuw=false}>: builtin.integer i64;
+        v144 = llvm.add v142, v143 <{nsw=false,nuw=false}>: builtin.integer i64;
+        v99 = llvm.gep <builtin.fp32 > (v86, v144)[OperandIdx(1)] : llvm.ptr (0);
+        v100 = llvm.load v99  : builtin.fp32 ;
+        v10 = llvm.select  v70 ? v85 : v100 : builtin.fp32 ;
+        v101 = llvm.extract_value where1_out1_v46[1] : llvm.ptr (0);
+        v102 = llvm.extract_value where1_out1_v46[4] : llvm.array [2 x builtin.integer i64];
+        v103 = llvm.extract_value v102[0] : builtin.integer i64;
+        v105 = llvm.extract_value v102[1] : builtin.integer i64;
+        v107 = llvm.extract_value where1_out1_v46[2] : builtin.integer i64;
+        v145 = llvm.mul v54, v103 <{nsw=false,nuw=false}>: builtin.integer i64;
+        v146 = llvm.add v107, v145 <{nsw=false,nuw=false}>: builtin.integer i64;
+        v147 = llvm.mul v55, v105 <{nsw=false,nuw=false}>: builtin.integer i64;
+        v148 = llvm.add v146, v147 <{nsw=false,nuw=false}>: builtin.integer i64;
+        v114 = llvm.gep <builtin.fp32 > (v101, v148)[OperandIdx(1)] : llvm.ptr (0);
+        llvm.store *v114 <- v10 ;
+        v151 = llvm.add iv_v131, v130 <{nsw=false,nuw=false}>: builtin.integer i64;
+        llvm.br ^for_op_header_block7v1(v151)
+
+      ^entry_split_block6v1():
+        v154 = llvm.add iv_v132, v130 <{nsw=false,nuw=false}>: builtin.integer i64;
+        llvm.br ^for_op_header_block9v1(v154)
+
+      ^entry_split_block8v1():
+        llvm.store *v11 <- where1_out1_v46 ;
+        llvm.return 
+    };
+    llvm.func @malloc: llvm.func <llvm.ptr (0)(builtin.integer i64) variadic = false>
+      [];
+    llvm.func @main: llvm.func <llvm.void (llvm.ptr (0), llvm.ptr (0)) variadic = false>
+      [] 
+    {
+      ^entry_block10v1(v155: llvm.ptr (0), v156: llvm.ptr (0)):
+        v157 = llvm.gep <llvm.ptr (0)> (v155)[Constant(0)] : llvm.ptr (0);
+        v158 = llvm.load v157  : llvm.ptr (0);
+        v159 = llvm.load v158  : llvm.struct <{ llvm.ptr (0), llvm.ptr (0), builtin.integer i64, llvm.array [2 x builtin.integer i64], llvm.array [2 x builtin.integer i64] } : Unpacked>;
+        v160 = llvm.gep <llvm.ptr (0)> (v155)[Constant(1)] : llvm.ptr (0);
+        v161 = llvm.load v160  : llvm.ptr (0);
+        v162 = llvm.load v161  : llvm.struct <{ llvm.ptr (0), llvm.ptr (0), builtin.integer i64, llvm.array [2 x builtin.integer i64], llvm.array [2 x builtin.integer i64] } : Unpacked>;
+        v163 = llvm.gep <llvm.ptr (0)> (v155)[Constant(2)] : llvm.ptr (0);
+        v164 = llvm.load v163  : llvm.ptr (0);
+        v165 = llvm.load v164  : llvm.struct <{ llvm.ptr (0), llvm.ptr (0), builtin.integer i64, llvm.array [2 x builtin.integer i64], llvm.array [2 x builtin.integer i64] } : Unpacked>;
+        v166 = llvm.gep <llvm.ptr (0)> (v156)[Constant(0)] : llvm.ptr (0);
+        v167 = llvm.load v166  : llvm.ptr (0);
+        v168 = llvm.call @model (v159, v162, v165, v167) : llvm.func <llvm.void (llvm.struct <{ llvm.ptr (0), llvm.ptr (0), builtin.integer i64, llvm.array [2 x builtin.integer i64], llvm.array [2 x builtin.integer i64] } : Unpacked>, llvm.struct <{ llvm.ptr (0), llvm.ptr (0), builtin.integer i64, llvm.array [2 x builtin.integer i64], llvm.array [2 x builtin.integer i64] } : Unpacked>, llvm.struct <{ llvm.ptr (0), llvm.ptr (0), builtin.integer i64, llvm.array [2 x builtin.integer i64], llvm.array [2 x builtin.integer i64] } : Unpacked>, llvm.ptr (0)) variadic = false>;
+        llvm.return 
+    }
+}
+
+outlined_attributes:
+!0 = [builtin_given_names = builtin.given_names [condition, x, y]]
+!1 = [builtin_given_names = builtin.given_names [where1_out1]]
+!2 = [builtin_given_names = builtin.given_names [iv]]
+!3 = [builtin_given_names = builtin.given_names [iv]]

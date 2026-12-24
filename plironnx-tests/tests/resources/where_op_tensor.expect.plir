@@ -1,0 +1,22 @@
+builtin.module @onnx_module 
+{
+  ^block1v1():
+    builtin.func @model: builtin.function <(tensor.ranked <2x2 : builtin.integer i1>, tensor.ranked <2x2 : builtin.fp32 >, tensor.ranked <2x2 : builtin.fp32 >) -> (tensor.ranked <2x2 : builtin.fp32 >)> 
+    {
+      ^entry_block2v1(condition_v0: tensor.ranked <2x2 : builtin.integer i1>, x_v1: tensor.ranked <2x2 : builtin.fp32 >, y_v2: tensor.ranked <2x2 : builtin.fp32 >) !0:
+        where1_out1_v4 = tensor.generate  : tensor.ranked <2x2 : builtin.fp32 >
+        {
+          ^entry_block3v1(v5: index.index , v6: index.index ):
+            v7 = tensor.extract condition_v0[v5, v6] : builtin.integer i1;
+            v8 = tensor.extract x_v1[v5, v6] : builtin.fp32 ;
+            v9 = tensor.extract y_v2[v5, v6] : builtin.fp32 ;
+            v10 = llvm.select  v7 ? v8 : v9 : builtin.fp32 ;
+            memref.yield v10
+        } !1;
+        onnx.return where1_out1_v4
+    }
+}
+
+outlined_attributes:
+!0 = [builtin_given_names = builtin.given_names [condition, x, y]]
+!1 = [builtin_given_names = builtin.given_names [where1_out1]]

@@ -47,6 +47,13 @@ pub fn gen_index_constant(ctx: &mut Context, ins: &mut dyn Inserter, value: usiz
     op.get_result(ctx)
 }
 
+/// Generate `lhs + rhs` and return its result.
+pub fn gen_add(ctx: &mut Context, ins: &mut dyn Inserter, lhs: Value, rhs: Value) -> Value {
+    let op = IndexAddOp::new(ctx, lhs, rhs);
+    ins.append_op(ctx, &op);
+    op.get_result(ctx)
+}
+
 /// Generate `lhs * rhs` and return its result.
 fn gen_mul(ctx: &mut Context, ins: &mut dyn Inserter, lhs: Value, rhs: Value) -> Value {
     let op = IndexMulOp::new(ctx, lhs, rhs);

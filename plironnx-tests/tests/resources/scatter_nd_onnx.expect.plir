@@ -1,0 +1,16 @@
+builtin.module @onnx_module 
+{
+  ^block1v1():
+    builtin.func @model: builtin.function <(tensor.ranked <8 : builtin.fp32 >, tensor.ranked <4 : builtin.fp32 >) -> (tensor.ranked <8 : builtin.fp32 >)> 
+    {
+      ^entry_block2v1(data_v0: tensor.ranked <8 : builtin.fp32 >, updates_v1: tensor.ranked <4 : builtin.fp32 >) !0:
+        constant1_out1_v2 = onnx.constant <memref.dense_elements <tensor.ranked <4x1 : builtin.integer i64> = [4, 3, 1, 7]>> : tensor.ranked <4x1 : builtin.integer i64> !1;
+        scatternd1_out1_v3 = onnx.scatter_nd data_v0, constant1_out1_v2, updates_v1 : tensor.ranked <8 : builtin.fp32 > !2;
+        onnx.return scatternd1_out1_v3
+    }
+}
+
+outlined_attributes:
+!0 = [builtin_given_names = builtin.given_names [data, updates]]
+!1 = [builtin_given_names = builtin.given_names [constant1_out1]]
+!2 = [builtin_given_names = builtin.given_names [scatternd1_out1]]

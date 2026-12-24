@@ -11,9 +11,14 @@ use burn_onnx::ModelGen;
 #[path = "tests/common/mod.rs"]
 mod common;
 
-/// Environment variable for the absolute path of `all-MiniLM-L6-v2`.
-/// See tests/bert.rs.
-const MINILM_ONNX: &str = "MINILM_ONNX";
+/// Models that are not in this repository:
+/// `(environment variable for its path, generated model name, cfg set if it is present)`.
+/// - `all-MiniLM-L6-v2`. See tests/bert.rs.
+/// - `SmolLM-135M`. See tests/llama.rs.
+const OPTIONAL_MODELS: [(&str, &str, &str); 2] = [
+    ("MINILM_ONNX", "minilm", "has_minilm"),
+    ("SMOLLM_ONNX", "smollm", "has_smollm"),
+];
 
 fn main() {
     let models = [
@@ -81,12 +86,33 @@ fn main() {
         "slice/slice.onnx",
         "slice/slice_shape_runtime.onnx",
         "unsqueeze/unsqueeze_like.onnx",
+        "neg/neg.onnx",
+        "sigmoid/sigmoid.onnx",
+        "sin/sin.onnx",
+        "cos/cos.onnx",
+        "equal/equal.onnx",
+        "greater/greater.onnx",
+        "where_op/where_op.onnx",
+        "where_op/where_op_broadcast.onnx",
+        "where_op/where_op_scalar_x.onnx",
+        "trilu/trilu_upper.onnx",
+        "trilu/trilu_lower.onnx",
+        "range/range_static.onnx",
+        "constant_of_shape/constant_of_shape_with_constant_input.onnx",
+        "expand/expand.onnx",
+        "scatter_nd/scatter_nd.onnx",
+        "scatter_nd/scatter_nd_2d.onnx",
+        "scatter_nd/scatter_nd_neg_idx.onnx",
+        "attention/attention_4d.onnx",
+        "attention/attention_attn_mask_float.onnx",
+        "attention/attention_attn_mask_bool.onnx",
         "../../../examples/onnx-inference/src/model/mnist.onnx",
         "../../../examples/image-classification-web/src/model/squeezenet1_opset16.onnx",
     ]
     .map(|model| common::onnx_tests_dir().join(model));
     let local_models = [
         "bert/bert_tiny.onnx",
+        "llama/llama_tiny.onnx",
         "mlp/mlp.onnx",
         "mlp/mlp_softmax.onnx",
         "mlp/mlp_dynamic_batch.onnx",
@@ -106,15 +132,17 @@ fn main() {
     }
 
     // The generated code has the name of the model file.
-    println!("cargo:rerun-if-env-changed={MINILM_ONNX}");
-    println!("cargo:rustc-check-cfg=cfg(has_minilm)");
-    if let Some(minilm) = env::var_os(MINILM_ONNX).map(PathBuf::from) {
-        println!("cargo:rerun-if-changed={}", minilm.display());
-        println!("cargo:rustc-cfg=has_minilm");
-        let out_dir = env::var_os("OUT_DIR").expect("cargo sets OUT_DIR");
-        let copy = Path::new(&out_dir).join("minilm.onnx");
-        fs::copy(&minilm, &copy).expect("failed to copy the MiniLM model");
-        model_gen.input(copy.to_str().expect("non-utf8 path"));
+    for (env_var, name, cfg) in OPTIONAL_MODELS {
+        println!("cargo:rerun-if-env-changed={env_var}");
+        println!("cargo:rustc-check-cfg=cfg({cfg})");
+        if let Some(model) = env::var_os(env_var).map(PathBuf::from) {
+            println!("cargo:rerun-if-changed={}", model.display());
+            println!("cargo:rustc-cfg={cfg}");
+            let out_dir = env::var_os("OUT_DIR").expect("cargo sets OUT_DIR");
+            let copy = Path::new(&out_dir).join(format!("{name}.onnx"));
+            fs::copy(&model, &copy).expect("failed to copy an optional model");
+            model_gen.input(copy.to_str().expect("non-utf8 path"));
+        }
     }
     model_gen.out_dir("model/").run_from_script();
 }

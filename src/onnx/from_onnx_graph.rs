@@ -9,11 +9,17 @@ use onnx_ir::{
     ArgType, Argument, DType, DataId, Node, OnnxGraph, OnnxGraphBuilder, TensorData, TensorDataExt,
     ValueSource,
     node::{
+        attention::AttentionNode,
         batch_norm::BatchNormConfig,
+        constant_of_shape::ConstantOfShapeShape,
+        expand::ExpandConfig,
         padding::{AutoPad, PaddingConfig1d, PaddingConfig2d},
+        range::{RangeInput, RangeNode},
         reduce::{ReduceAxes, ReduceConfig},
         reshape::ReshapeInput,
+        scatter_nd::ScatterNDReduction,
         slice::SliceInput,
+        trilu::TriluDiagonal,
         unsqueeze::UnsqueezeConfig,
     },
 };
@@ -32,8 +38,9 @@ use pliron::{
         inserter::{IRInserter, Inserter},
         listener::DummyListener,
     },
+    irfmt::printers::{enclosed, iter_with_sep_by},
     op::Op,
-    printable::Printable,
+    printable::{ListSeparator, Printable},
     result::Result,
     r#type::{TypeHandle, Typed, TypedHandle},
     utils::table::HMap,
@@ -43,12 +50,14 @@ use pliron::{
 use crate::onnx::{
     attributes::{constant_value_attr, constant_value_attr_from_bytes},
     dim_sizes::{
-        DimSizeProduct, gen_dim_size, gen_div_ceil, gen_index_constant, gen_min, gen_slice_sizes,
+        DimSizeProduct, gen_add, gen_dim_size, gen_div_ceil, gen_index_constant, gen_min,
+        gen_slice_sizes,
     },
     ops::{
-        AddOp, AveragePoolOp, CastOp, ConcatOp, ConstantOp, ConvOp, DivOp, ErfOp, ExpOp,
-        FloatUnaryOpInterface, GatherOp, LogOp, MatMulOp, MaxPoolOp, MulOp, PadsAttr, ReduceMaxOp,
-        ReduceSumOp, ReluOp, ReshapeOp, ReturnOp, SqrtOp, SubOp, TransposeOp, concat_shape,
+        AddOp, AveragePoolOp, CastOp, CompareOpInterface, ConcatOp, ConstantOp, ConvOp, CosOp,
+        DivOp, EqualOp, ErfOp, ExpOp, FloatUnaryOpInterface, GatherOp, GreaterOp, LogOp, MatMulOp,
+        MaxPoolOp, MulOp, PadsAttr, RangeOp, ReduceMaxOp, ReduceSumOp, ReluOp, ReshapeOp, ReturnOp,
+        ScatterNDOp, SinOp, SqrtOp, SubOp, TransposeOp, TriluOp, WhereOp, concat_shape,
         gather_shape, matmul_shapes, onnx_reduced_shape,
     },
     types::{
@@ -62,7 +71,7 @@ use pliron_tensor::memref::type_interfaces::{Dimension, MultiDimensionalType, Sh
 use pliron_tensor::tensor::attributes::{
     CastSignednessAttr, ConvParamsAttr, PoolParamsAttr, WindowParamsAttr,
 };
-use pliron_tensor::tensor::ops::{ExtractSliceOp, SplatOp, window_count};
+use pliron_tensor::tensor::ops::{BroadcastOp, ExtractSliceOp, SplatOp, window_count};
 use pliron_tensor::tensor::types::{RankedTensorType, broadcast_shapes, can_broadcast_to};
 
 type OpInserter = IRInserter<DummyListener>;
@@ -102,6 +111,43 @@ pub enum FromOnnxGraphErr {
     ShapeValueAsOperand { name: String, node: String },
     #[error("The node `{0}` must select elements of a shape value with constant indices")]
     DynamicShapeIndex(String),
+    #[error("The node `{0}` computes a shape value element that overflows a 64-bit integer")]
+    ShapeValueOverflow(String),
+    #[error("The node `{0}` compares shape values whose equality is not known at compile time")]
+    UnknownShapeComparison(String),
+    #[error("The node `{0}` selects shape value elements with a condition that is not constant")]
+    UnknownShapeCondition(String),
+    #[error("The node `{0}` has shape value operands whose lengths cannot be broadcast")]
+    ShapeLengthMismatch(String),
+    #[error("The node `{0}` needs a size that is not negative, but its size can be negative")]
+    NegativeSize(String),
+    #[error(
+        "The node `{0}` compares unsigned integers or booleans for order, which is not supported"
+    )]
+    UnsignedIntegerCompare(String),
+    #[error(
+        "The node `{0}` needs integer start and limit values computed from shapes or constants, \
+         and a positive constant delta"
+    )]
+    UnsupportedRange(String),
+    #[error(
+        "The node `{0}` must have a start that is a constant, or a runtime start of type int64"
+    )]
+    RangeStartType(String),
+    #[error("The node `{0}` has a number of elements that cannot be computed at compile time")]
+    UnknownRangeSize(String),
+    #[error("The node `{node}` cannot expand the input shape <{input}> to the shape {target}")]
+    NotExpandable {
+        node: String,
+        input: Shape,
+        target: String,
+    },
+    #[error("The node `{0}` needs a compile-time diagonal offset")]
+    DynamicTriluDiagonal(String),
+    #[error("The node `{0}` uses a reduction, which is not supported")]
+    UnsupportedScatterReduction(String),
+    #[error("The node `{node}` uses an Attention feature that is not supported: {feature}")]
+    UnsupportedAttention { node: String, feature: String },
     #[error("The node `{node}` selects element {index} of a shape value of length {len}")]
     ShapeIndexOutOfBounds {
         node: String,
@@ -188,13 +234,32 @@ pub enum FromOnnxGraphErr {
     },
 }
 
-/// Element of a [Definition::Shape].
+/// Runtime size of a ranked `tensor`'s dynamic `dim`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TensorDimSize {
+    pub tensor: Value,
+    pub dim: usize,
+}
+
+impl TensorDimSize {
+    /// Generate code to compute `self` as an index, and return it.
+    fn gen_value(&self, ctx: &mut Context, ins: &mut OpInserter) -> Value {
+        gen_dim_size(ctx, ins, self.tensor, self.dim)
+    }
+}
+
+/// Element of a [Definition::Shape].
+#[derive(Debug, Clone)]
 pub enum ShapeElement {
     /// Compile time known Integer
     Constant(i64),
-    /// Runtime size of a ranked `tensor`'s dynamic `dim`.
-    DimSize { tensor: Value, dim: usize },
+    /// Runtime size of a dimension.
+    DimSize(TensorDimSize),
+    /// `constant` + sum of `dims`.
+    Sum {
+        constant: i64,
+        dims: Vec<TensorDimSize>,
+    },
 }
 
 impl ShapeElement {
@@ -202,10 +267,120 @@ impl ShapeElement {
     fn of_dim(tensor: Value, dim: usize, dim_type: &Dimension) -> Self {
         match dim_type {
             Dimension::Static(size) => ShapeElement::Constant(*size as i64),
-            Dimension::Dynamic => ShapeElement::DimSize { tensor, dim },
+            Dimension::Dynamic => ShapeElement::DimSize(TensorDimSize { tensor, dim }),
+        }
+    }
+
+    /// `constant` + sum of `dims`, in its simplest form.
+    fn from_terms(constant: i64, dims: Vec<TensorDimSize>) -> Self {
+        match (constant, &dims[..]) {
+            (_, []) => ShapeElement::Constant(constant),
+            (0, &[dim_size]) => ShapeElement::DimSize(dim_size),
+            _ => ShapeElement::Sum { constant, dims },
+        }
+    }
+
+    /// `self` separated out into a constant term and runtime dimension sizes.
+    fn terms(&self) -> (i64, Vec<TensorDimSize>) {
+        match self {
+            ShapeElement::Constant(constant) => (*constant, vec![]),
+            ShapeElement::DimSize(dim_size) => (0, vec![*dim_size]),
+            ShapeElement::Sum { constant, dims } => (*constant, dims.clone()),
+        }
+    }
+
+    /// Lowest value of `self`.
+    ///
+    /// This is just `self`'s [constant term](Self::terms)
+    /// since the runtime dimension sizes are non-negative.
+    fn lower_bound(&self) -> i64 {
+        self.terms().0
+    }
+
+    /// `self + other`.
+    ///
+    /// Returns `None` on constant terms overflow.
+    fn checked_add(&self, other: &Self) -> Option<Self> {
+        let (constant, mut dims) = self.terms();
+        let (other_constant, other_dims) = other.terms();
+        dims.extend(other_dims);
+        Some(Self::from_terms(
+            constant.checked_add(other_constant)?,
+            dims,
+        ))
+    }
+
+    /// `self - other`.
+    ///
+    /// Returns `None` if
+    /// - a runtime size of `other` is not a term of `self`, or
+    /// - the constant terms overflow.
+    fn checked_sub(&self, other: &Self) -> Option<Self> {
+        let (constant, mut dims) = self.terms();
+        let (other_constant, other_dims) = other.terms();
+        for other_dim in other_dims {
+            let position = dims.iter().position(|dim| *dim == other_dim)?;
+            dims.remove(position);
+        }
+        Some(Self::from_terms(
+            constant.checked_sub(other_constant)?,
+            dims,
+        ))
+    }
+
+    /// Generate code to compute `self` as an index, and return it.
+    ///
+    /// Returns `None` if `self`'s constant term is negative.
+    fn gen_index(&self, ctx: &mut Context, ins: &mut OpInserter) -> Option<Value> {
+        let (constant, dims) = self.terms();
+        let constant = usize::try_from(constant).ok()?;
+        let mut sum = None;
+        for dim_size in dims {
+            let size = dim_size.gen_value(ctx, ins);
+            sum = Some(match sum {
+                None => size,
+                Some(sum) => gen_add(ctx, ins, sum, size),
+            });
+        }
+        Some(match sum {
+            None => gen_index_constant(ctx, ins, constant),
+            Some(sum) if constant == 0 => sum,
+            Some(sum) => {
+                let constant = gen_index_constant(ctx, ins, constant);
+                gen_add(ctx, ins, sum, constant)
+            }
+        })
+    }
+
+    /// `self`'s value when it is a compile time constant.
+    fn constant(&self) -> Option<i64> {
+        match self {
+            ShapeElement::Constant(constant) => Some(*constant),
+            _ => None,
         }
     }
 }
+
+/// Two elements are equal when they have
+/// - the same constant term and
+/// - the same runtime sizes in any order
+impl PartialEq for ShapeElement {
+    fn eq(&self, other: &Self) -> bool {
+        let (constant, mut dims) = self.terms();
+        let (other_constant, other_dims) = other.terms();
+        if constant != other_constant || dims.len() != other_dims.len() {
+            return false;
+        }
+        other_dims.iter().all(|other_dim| {
+            dims.iter()
+                .position(|dim| dim == other_dim)
+                .map(|position| dims.swap_remove(position))
+                .is_some()
+        })
+    }
+}
+
+impl Eq for ShapeElement {}
 
 /// Definition of an ONNX name.
 #[derive(Debug, Clone)]
@@ -421,7 +596,7 @@ fn build_shape_node(
                     };
                     usize::try_from(position)
                         .ok()
-                        .and_then(|position| data.get(position).copied())
+                        .and_then(|position| data.get(position).cloned())
                         .ok_or_else(|| {
                             input_error_noloc!(FromOnnxGraphErr::ShapeIndexOutOfBounds {
                                 node: gather.name.clone(),
@@ -460,6 +635,52 @@ fn build_shape_node(
                 elements.extend(resolve_shape_value(scopes, input, &concat.name)?);
             }
             elements
+        }
+
+        Node::Add(add) if is_shape_computation(scopes, &add.inputs) => {
+            expect_arity(node, add.inputs.len(), 2, add.outputs.len(), 1)?;
+            let operands = resolve_shape_operands(scopes, &add.inputs, &add.name)?;
+            operands
+                .iter()
+                .map(|pair| {
+                    pair[0].checked_add(&pair[1]).ok_or_else(|| {
+                        input_error_noloc!(FromOnnxGraphErr::ShapeValueOverflow(add.name.clone()))
+                    })
+                })
+                .collect::<Result<_>>()?
+        }
+
+        // An element is 1 iff the operand elements are equal.
+        Node::Equal(equal) if is_shape_computation(scopes, &equal.inputs) => {
+            expect_arity(node, equal.inputs.len(), 2, equal.outputs.len(), 1)?;
+            let operands = resolve_shape_operands(scopes, &equal.inputs, &equal.name)?;
+            operands
+                .iter()
+                .map(|pair| {
+                    let equal = shape_elements_equal(&pair[0], &pair[1]).ok_or_else(|| {
+                        input_error_noloc!(FromOnnxGraphErr::UnknownShapeComparison(
+                            equal.name.clone()
+                        ))
+                    })?;
+                    Ok(ShapeElement::Constant(equal.into()))
+                })
+                .collect::<Result<_>>()?
+        }
+
+        // A condition element must be a compile time constant.
+        Node::Where(where_op) if is_shape_computation(scopes, &where_op.inputs) => {
+            expect_arity(node, where_op.inputs.len(), 3, where_op.outputs.len(), 1)?;
+            let operands = resolve_shape_operands(scopes, &where_op.inputs, &where_op.name)?;
+            operands
+                .into_iter()
+                .map(|mut triple| match triple[0].constant() {
+                    Some(0) => Ok(triple.swap_remove(2)),
+                    Some(_) => Ok(triple.swap_remove(1)),
+                    None => input_err_noloc!(FromOnnxGraphErr::UnknownShapeCondition(
+                        where_op.name.clone()
+                    )),
+                })
+                .collect::<Result<_>>()?
         }
 
         _ => return Ok(None),
@@ -763,7 +984,7 @@ fn build_node(
                 .expect("a BatchNormalization scale must be a tensor with an element type");
 
             let param_ty = scale.get_type(ctx);
-            let epsilon = gen_scalar_constant(ctx, ins, epsilon, dtype)?;
+            let epsilon = gen_scalar_constant_from_f64(ctx, ins, epsilon, dtype)?;
             let var_epsilon = gen_binary(ctx, ins, node, var, epsilon, param_ty, AddOp::new)?;
             let std_dev = SqrtOp::new(ctx, var_epsilon);
             ins.append_op(ctx, &std_dev);
@@ -1046,6 +1267,163 @@ fn build_node(
             Ok(vec![result])
         }
 
+        Node::Sin(sin) => build_unary::<SinOp>(ctx, ins, scopes, node, &sin.inputs, &sin.outputs),
+        Node::Cos(cos) => build_unary::<CosOp>(ctx, ins, scopes, node, &cos.inputs, &cos.outputs),
+
+        // `-x = x * -1`, which also gives `-0.0` for `0.0`.
+        Node::Neg(neg) => {
+            expect_arity(node, neg.inputs.len(), 1, neg.outputs.len(), 1)?;
+            let input = resolve_operand(ctx, ins, scopes, &neg.inputs[0], &neg.name)?;
+            let dtype = arg_dtype(&neg.inputs[0].ty)
+                .expect("a Neg input must be a tensor or a scalar with an element type");
+            Ok(vec![gen_scaled(ctx, ins, node, (input, dtype), -1.0)?])
+        }
+
+        // `sigmoid(x) = 1 / (1 + exp(-x))`
+        Node::Sigmoid(sigmoid) => {
+            expect_arity(node, sigmoid.inputs.len(), 1, sigmoid.outputs.len(), 1)?;
+            let input = resolve_operand(ctx, ins, scopes, &sigmoid.inputs[0], &sigmoid.name)?;
+            let dtype = arg_dtype(&sigmoid.inputs[0].ty)
+                .expect("a Sigmoid input must be a tensor or a scalar with an element type");
+            let negated = gen_scaled(ctx, ins, node, (input, dtype), -1.0)?;
+            let exp = ExpOp::new(ctx, negated);
+            ins.append_op(ctx, &exp);
+            let one = gen_scalar_constant_from_f64(ctx, ins, 1.0, dtype)?;
+            let input_ty = input.get_type(ctx);
+            let denominator = gen_binary(
+                ctx,
+                ins,
+                node,
+                exp.get_result(ctx),
+                one,
+                input_ty,
+                AddOp::new,
+            )?;
+            let declared = arg_type_to_type(ctx, &sigmoid.outputs[0].ty)?;
+            let result = gen_binary(ctx, ins, node, one, denominator, declared, DivOp::new)?;
+            Ok(vec![result])
+        }
+
+        Node::Equal(equal) => {
+            build_compare::<EqualOp>(ctx, ins, scopes, node, (&equal.inputs, &equal.outputs))
+        }
+        Node::Greater(greater) => {
+            let not_signed = |input: &Argument| {
+                is_arg_element_unsigned(&input.ty)
+                    || matches!(arg_dtype(&input.ty), Some(DType::Bool(_)))
+            };
+            if greater.inputs.iter().any(not_signed) {
+                // `dtype_to_type` converts unsigned and boolean types to signless integers,
+                // which are compared as signed integers.
+                return input_err_noloc!(FromOnnxGraphErr::UnsignedIntegerCompare(
+                    greater.name.clone()
+                ));
+            }
+            build_compare::<GreaterOp>(ctx, ins, scopes, node, (&greater.inputs, &greater.outputs))
+        }
+
+        Node::Where(where_op) => {
+            let (inputs, outputs) = (&where_op.inputs, &where_op.outputs);
+            expect_arity(node, inputs.len(), 3, outputs.len(), 1)?;
+            let [condition, on_true, on_false] =
+                [0, 1, 2].map(|i| resolve_operand(ctx, ins, scopes, &inputs[i], &where_op.name));
+            let operands = [condition?, on_true?, on_false?];
+            let inferred = operands
+                .iter()
+                .try_fold(Shape::default(), |shape, operand| {
+                    broadcast_shapes(&shape, &value_shape(ctx, operand.get_type(ctx))?)
+                });
+            let declared = arg_type_to_type(ctx, &outputs[0].ty)?;
+            let result_ty = refine_result_type(ctx, node, declared, inferred)?;
+            let [condition, on_true, on_false] = operands;
+            let op = WhereOp::new(ctx, condition, on_true, on_false, result_ty);
+            ins.append_op(ctx, &op);
+            Ok(vec![op.get_result(ctx)])
+        }
+
+        Node::Range(range) => build_range(ctx, ins, scopes, node, range),
+
+        Node::ConstantOfShape(constant) => {
+            let (inputs, outputs) = (&constant.inputs, &constant.outputs);
+            // The shape is an optional input. We read it through `config`.
+            let num_inputs = inputs.len().min(1);
+            expect_arity(node, inputs.len(), num_inputs, outputs.len(), 1)?;
+            let shape = match &constant.config.shape {
+                ConstantOfShapeShape::Static(shape) => {
+                    shape.iter().copied().map(ShapeElement::Constant).collect()
+                }
+                ConstantOfShapeShape::Runtime(input) => {
+                    resolve_shape_value(scopes, &inputs[input.input_index], &constant.name)?
+                }
+            };
+            // ONNX's default value is a float 0.
+            let data = constant
+                .config
+                .value
+                .clone()
+                .unwrap_or_else(|| TensorData::new(vec![0f32], [1]));
+            let declared = arg_type_to_type(ctx, &outputs[0].ty)?;
+            let element_type = value_element_type(ctx, declared)
+                .expect("a ConstantOfShape result must have an element type");
+            let value = ConstantOp::new(ctx, constant_value_attr(ctx, &data, element_type)?);
+            ins.append_op(ctx, &value);
+            let value = value.get_result(ctx);
+            if TypedHandle::<RankedTensorType>::from_handle(declared, ctx).is_err() {
+                return Ok(vec![value]);
+            }
+            let (result_ty, dynamic_dims) = gen_sized_result(ctx, ins, node, declared, shape)?;
+            let op = SplatOp::new(ctx, value, dynamic_dims, result_ty);
+            ins.append_op(ctx, &op);
+            Ok(vec![op.get_result(ctx)])
+        }
+
+        Node::Expand(expand) => {
+            expect_arity(node, expand.inputs.len(), 2, expand.outputs.len(), 1)?;
+            let target = match &expand.config {
+                ExpandConfig::Static(shape) => {
+                    shape.iter().copied().map(ShapeElement::Constant).collect()
+                }
+                ExpandConfig::Runtime(input) => {
+                    resolve_shape_value(scopes, &expand.inputs[input.input_index], &expand.name)?
+                }
+            };
+            let input = resolve_operand(ctx, ins, scopes, &expand.inputs[0], &expand.name)?;
+            let declared = arg_type_to_type(ctx, &expand.outputs[0].ty)?;
+            build_expand(ctx, ins, node, input, &target, declared)
+        }
+
+        Node::Trilu(trilu) => {
+            // The diagonal offset is an optional input. We read it through `config`.
+            let num_inputs = trilu.inputs.len().clamp(1, 2);
+            expect_arity(node, trilu.inputs.len(), num_inputs, trilu.outputs.len(), 1)?;
+            let TriluDiagonal::Static(diagonal) = trilu.config.diagonal else {
+                return input_err_noloc!(FromOnnxGraphErr::DynamicTriluDiagonal(
+                    trilu.name.clone()
+                ));
+            };
+            let input = resolve_operand(ctx, ins, scopes, &trilu.inputs[0], &trilu.name)?;
+            let op = TriluOp::new(ctx, input, trilu.config.upper, diagonal);
+            ins.append_op(ctx, &op);
+            Ok(vec![op.get_result(ctx)])
+        }
+
+        Node::ScatterND(scatter) => {
+            let (inputs, outputs) = (&scatter.inputs, &scatter.outputs);
+            expect_arity(node, inputs.len(), 3, outputs.len(), 1)?;
+            if scatter.config.reduction != ScatterNDReduction::None {
+                return input_err_noloc!(FromOnnxGraphErr::UnsupportedScatterReduction(
+                    scatter.name.clone()
+                ));
+            }
+            let [data, indices, updates] =
+                [0, 1, 2].map(|i| resolve_operand(ctx, ins, scopes, &inputs[i], &scatter.name));
+            let op = ScatterNDOp::new(ctx, data?, indices?, updates?);
+            ins.append_op(ctx, &op);
+            Ok(vec![op.get_result(ctx)])
+        }
+
+        Node::Attention(attention) => build_attention(ctx, ins, scopes, node, attention),
+
         other => input_err_noloc!(FromOnnxGraphErr::UnsupportedNode(node_kind(other))),
     }
 }
@@ -1168,7 +1546,7 @@ fn build_reduce_mean(
 
     let count = DimSizeProduct::of_dims(ctx, input, reduced_dims);
     let count = match count.static_value() {
-        Some(count) => gen_scalar_constant(ctx, ins, count as f64, dtype)?,
+        Some(count) => gen_scalar_constant_from_f64(ctx, ins, count as f64, dtype)?,
         None => {
             let i64_type = dtype_to_type(ctx, DType::I64)?;
             let count = count.gen_value(ctx, ins);
@@ -1572,6 +1950,333 @@ fn gen_reduce<T: Op>(
     Ok(result)
 }
 
+/// Build the comparison `node` of two broadcast operands, with an `i1` result.
+fn build_compare<T: CompareOpInterface + Op>(
+    ctx: &mut Context,
+    ins: &mut OpInserter,
+    scopes: &mut ValueScopes,
+    node: &Node,
+    (inputs, outputs): (&[Argument], &[Argument]),
+) -> Result<Vec<Value>> {
+    expect_arity(node, inputs.len(), 2, outputs.len(), 1)?;
+    let lhs = resolve_operand(ctx, ins, scopes, &inputs[0], node.name())?;
+    let rhs = resolve_operand(ctx, ins, scopes, &inputs[1], node.name())?;
+    let declared = arg_type_to_type(ctx, &outputs[0].ty)?;
+    let result = gen_binary(ctx, ins, node, lhs, rhs, declared, T::new)?;
+    Ok(vec![result])
+}
+
+/// Build an ONNX `Range`: a rank 1 tensor of integers in `[start, limit)`, with the element
+/// at position `i` being `start + i * delta`.
+///
+/// - `start` and `limit` must be constants or shape values.
+/// - `delta` must be a positive constant.
+///
+/// The number of elements in the built range is `max(ceil((limit - start) / delta), 0)`.
+/// Since the import computes `limit - start` symbolically, each runtime dimension size in
+/// `start` must also be a summand of `limit`.
+fn build_range(
+    ctx: &mut Context,
+    ins: &mut OpInserter,
+    scopes: &mut ValueScopes,
+    node: &Node,
+    range: &RangeNode,
+) -> Result<Vec<Value>> {
+    let (inputs, outputs) = (&range.inputs, &range.outputs);
+    expect_arity(node, inputs.len(), 3, outputs.len(), 1)?;
+    let unsupported = || input_error_noloc!(FromOnnxGraphErr::UnsupportedRange(range.name.clone()));
+    let unknown_size =
+        || input_error_noloc!(FromOnnxGraphErr::UnknownRangeSize(range.name.clone()));
+    let resolve = |input: &RangeInput| match input {
+        RangeInput::Static(value) => Ok(ShapeElement::Constant(*value)),
+        RangeInput::StaticFloat(_) => Err(unsupported()),
+        RangeInput::Runtime(input) => {
+            match &resolve_shape_value(scopes, &inputs[input.input_index], &range.name)?[..] {
+                [element] => Ok(element.clone()),
+                _ => Err(unsupported()),
+            }
+        }
+    };
+    let config = &range.config;
+    let start = resolve(&config.start)?;
+    let limit = resolve(&config.limit)?;
+    let delta = resolve(&config.delta)?
+        .constant()
+        .filter(|delta| *delta > 0)
+        .ok_or_else(unsupported)?;
+    let dtype = arg_dtype(&outputs[0].ty)
+        .filter(|dtype| !dtype.is_float() && !matches!(dtype, DType::Bool(_)))
+        .ok_or_else(unsupported)?;
+    let delta_size = usize::try_from(delta).map_err(|_| unsupported())?;
+
+    let distance = limit.checked_sub(&start).ok_or_else(unknown_size)?;
+    let (size_dim, size) = match distance.constant() {
+        Some(distance) => {
+            let distance = usize::try_from(distance.max(0)).map_err(|_| unknown_size())?;
+            (Dimension::Static(distance.div_ceil(delta_size)), None)
+        }
+        None => {
+            let distance = distance.gen_index(ctx, ins).ok_or_else(unknown_size)?;
+            let size = gen_div_ceil(ctx, ins, distance, delta_size);
+            (Dimension::Dynamic, Some(size))
+        }
+    };
+
+    let element_type = dtype_to_type(ctx, dtype)?;
+    let start = match start.constant() {
+        Some(start) => gen_scalar_constant_from_i64(ctx, ins, start, dtype)?,
+        None => {
+            if dtype != DType::I64 {
+                return input_err_noloc!(FromOnnxGraphErr::RangeStartType(range.name.clone()));
+            }
+            let start = start.gen_index(ctx, ins).ok_or_else(unsupported)?;
+            let op = IndexToIntegerOp::new(ctx, start, element_type);
+            ins.append_op(ctx, &op);
+            op.get_result(ctx)
+        }
+    };
+    let delta = gen_scalar_constant_from_i64(ctx, ins, delta, dtype)?;
+    let declared = arg_type_to_type(ctx, &outputs[0].ty)?;
+    let result_ty = TypedHandle::<RankedTensorType>::from_handle(
+        refine_result_type(ctx, node, declared, Some(vec![size_dim].into()))?,
+        ctx,
+    )?;
+    let size = size.filter(|_| result_ty.deref(ctx).num_dynamic_dimensions() != 0);
+    let op = RangeOp::new(ctx, start, delta, size, result_ty);
+    ins.append_op(ctx, &op);
+    Ok(vec![op.get_result(ctx)])
+}
+
+/// [Refine](refine_result_type) `node`'s `declared` result tensor type
+/// with dimension `sizes` and generate code to compute the result's
+/// dynamic dimension sizes.
+///
+/// Returns the result type and the generated sizes.
+fn gen_sized_result(
+    ctx: &mut Context,
+    ins: &mut OpInserter,
+    node: &Node,
+    declared: TypeHandle,
+    sizes: Vec<ShapeElement>,
+) -> Result<(TypedHandle<RankedTensorType>, Vec<Value>)> {
+    let negative = || input_error_noloc!(FromOnnxGraphErr::NegativeSize(node.name().to_string()));
+    let inferred = sizes
+        .iter()
+        .map(|size| match size {
+            ShapeElement::Constant(size) => usize::try_from(*size)
+                .map(Dimension::Static)
+                .map_err(|_| negative()),
+            size if size.lower_bound() < 0 => Err(negative()),
+            _ => Ok(Dimension::Dynamic),
+        })
+        .collect::<Result<Shape>>()?;
+    let result_ty = TypedHandle::<RankedTensorType>::from_handle(
+        refine_result_type(ctx, node, declared, Some(inferred.clone()))?,
+        ctx,
+    )?;
+    let result_shape = result_ty.deref(ctx).shape().clone();
+    // The declared rank must equal the number of sizes.
+    if result_shape.rank() != inferred.rank() {
+        return input_err_noloc!(FromOnnxGraphErr::ShapeConflict {
+            node: node.name().to_string(),
+            declared: result_shape,
+            inferred,
+        });
+    }
+    let dynamic_dims = sizes
+        .iter()
+        .zip(result_shape.iter())
+        .filter(|(_, dim_size)| matches!(dim_size, Dimension::Dynamic))
+        .map(|(size, _)| {
+            size.gen_index(ctx, ins)
+                .expect("the lower bound of a size is not negative")
+        })
+        .collect();
+    Ok((result_ty, dynamic_dims))
+}
+
+/// Build an ONNX `Expand` of `input` to the shape value `target`, with ONNX broadcasting.
+///
+/// Each result dimension's size is calculated by the first matching case:
+///
+/// ```text
+/// t      if i is absent or i = 1
+/// i      if t is absent or t = 1
+/// error  if i and t are different constants
+/// t      if t is a constant          (assumes i = t)
+/// i      otherwise                   (assumes t = 1 or t = i)
+/// ```
+///
+/// where:
+/// - `i` is the aligned `input` dimension's size
+/// - `t` is the aligned `target` size
+fn build_expand(
+    ctx: &mut Context,
+    ins: &mut OpInserter,
+    node: &Node,
+    input: Value,
+    target: &[ShapeElement],
+    declared: TypeHandle,
+) -> Result<Vec<Value>> {
+    let input_shape = value_shape(ctx, input.get_type(ctx))
+        .ok_or_else(|| input_error_noloc!(FromOnnxGraphErr::NotATensor(node.name().to_string())))?;
+    let rank = input_shape.rank().max(target.len());
+    let not_expandable = || {
+        let target = iter_with_sep_by(
+            target.iter(),
+            ListSeparator::CharSpace(','),
+            |element, _, _, f| match element.constant() {
+                Some(size) => write!(f, "{size}"),
+                None => write!(f, "?"),
+            },
+        );
+        input_error_noloc!(FromOnnxGraphErr::NotExpandable {
+            node: node.name().to_string(),
+            input: input_shape.clone(),
+            target: enclosed("[", "]", target).disp(ctx).to_string(),
+        })
+    };
+    let sizes = (0..rank)
+        .map(|dim| {
+            let input_dim = (dim + input_shape.rank()).checked_sub(rank);
+            let target_size = (dim + target.len()).checked_sub(rank).map(|i| &target[i]);
+            let input_size =
+                |input_dim: usize| ShapeElement::of_dim(input, input_dim, &input_shape[input_dim]);
+            Ok(match (input_dim, target_size) {
+                (None, Some(target_size)) => target_size.clone(),
+                (Some(input_dim), None) => input_size(input_dim),
+                (Some(input_dim), Some(target_size)) => {
+                    match (&input_shape[input_dim], target_size.constant()) {
+                        (_, Some(1)) => input_size(input_dim),
+                        (Dimension::Static(1), _) => target_size.clone(),
+                        (&Dimension::Static(size), Some(target_size))
+                            if i64::try_from(size).ok() != Some(target_size) =>
+                        {
+                            return Err(not_expandable());
+                        }
+                        (Dimension::Static(_), _) => input_size(input_dim),
+                        (Dimension::Dynamic, Some(_)) => target_size.clone(),
+                        (Dimension::Dynamic, None) => input_size(input_dim),
+                    }
+                }
+                (None, None) => unreachable!("each dimension is in the input or the target"),
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let (result_ty, dynamic_dims) = gen_sized_result(ctx, ins, node, declared, sizes)?;
+    let result = if TypedHandle::<RankedTensorType>::from_handle(input.get_type(ctx), ctx).is_ok() {
+        let op = BroadcastOp::new(ctx, input, dynamic_dims, result_ty);
+        ins.append_op(ctx, &op);
+        op.get_result(ctx)
+    } else {
+        let op = SplatOp::new(ctx, input, dynamic_dims, result_ty);
+        ins.append_op(ctx, &op);
+        op.get_result(ctx)
+    };
+    Ok(vec![result])
+}
+
+/// Build an ONNX `Attention` of rank 4 inputs:
+///
+/// ```text
+/// softmax(Q * transpose(K) * scale + mask) * V
+/// ```
+///
+/// where the softmax is along the last dimension.
+///
+/// A boolean `mask` is replaced by `mask ? 0 : -inf`.
+fn build_attention(
+    ctx: &mut Context,
+    ins: &mut OpInserter,
+    scopes: &mut ValueScopes,
+    node: &Node,
+    attention: &AttentionNode,
+) -> Result<Vec<Value>> {
+    let (inputs, outputs, config) = (&attention.inputs, &attention.outputs, &attention.config);
+    let unsupported = |feature: &str| {
+        input_err_noloc!(FromOnnxGraphErr::UnsupportedAttention {
+            node: attention.name.clone(),
+            feature: feature.to_string(),
+        })
+    };
+    let is_provided = |input: &&Argument| !matches!(input.value_source, ValueSource::Optional);
+    // The mask is optional, and the past key and value inputs after it are checked below.
+    let num_inputs = inputs.len().min(4);
+    expect_arity(node, num_inputs, num_inputs.max(3), outputs.len(), 1)?;
+    if inputs.iter().skip(4).any(|input| is_provided(&input)) {
+        return unsupported("past key and value inputs");
+    }
+    if config.is_causal {
+        return unsupported("a causal mask");
+    }
+    if config.softcap != 0.0 {
+        return unsupported("a softcap");
+    }
+
+    let [query, key, value] =
+        [0, 1, 2].map(|i| resolve_operand(ctx, ins, scopes, &inputs[i], &attention.name));
+    let (query, key, value) = (query?, key?, value?);
+    let shapes = [query, key, value].map(|operand| value_shape(ctx, operand.get_type(ctx)));
+    let [Some(query_shape), Some(key_shape), Some(_)] = &shapes else {
+        return unsupported("scalar inputs");
+    };
+    if shapes.iter().flatten().any(|shape| shape.rank() != 4) {
+        return unsupported("inputs of a rank other than 4");
+    }
+    if let (Dimension::Static(query_heads), Dimension::Static(key_heads)) =
+        (&query_shape[1], &key_shape[1])
+        && query_heads != key_heads
+    {
+        return unsupported("different numbers of query and key heads");
+    }
+    let dtype = arg_dtype(&inputs[0].ty).expect("an Attention query has an element type");
+    let scale = match (config.scale, &query_shape[3]) {
+        (Some(scale), _) => scale,
+        (None, Dimension::Static(head_size)) => 1.0 / (*head_size as f64).sqrt(),
+        (None, Dimension::Dynamic) => {
+            return unsupported("a default scale for a dynamic head size");
+        }
+    };
+    let element_type = dtype_to_type(ctx, dtype)?;
+    let unknown_shape: TypeHandle =
+        RankedTensorType::get(ctx, element_type, vec![Dimension::Dynamic; 4]).into();
+
+    let key_transposed = TransposeOp::new(ctx, key, vec![0, 1, 3, 2]);
+    ins.append_op(ctx, &key_transposed);
+    let scores = gen_matmul(
+        ctx,
+        ins,
+        node,
+        query,
+        key_transposed.get_result(ctx),
+        unknown_shape,
+    )?;
+    let mut scores = gen_scaled(ctx, ins, node, (scores, dtype), scale as f32)?;
+    let scores_ty = scores.get_type(ctx);
+    if let Some(mask) = inputs.get(3).filter(is_provided) {
+        let mask_value = resolve_operand(ctx, ins, scopes, mask, &attention.name)?;
+        let mask_value = match arg_dtype(&mask.ty) {
+            Some(DType::Bool(_)) => {
+                let keep = gen_scalar_constant_from_f64(ctx, ins, 0.0, dtype)?;
+                let discard = gen_scalar_constant_from_f64(ctx, ins, f64::NEG_INFINITY, dtype)?;
+                let mask_shape = value_shape(ctx, mask_value.get_type(ctx)).unwrap_or_default();
+                let mask_ty = RankedTensorType::get(ctx, element_type, mask_shape).into();
+                let op = WhereOp::new(ctx, mask_value, keep, discard, mask_ty);
+                ins.append_op(ctx, &op);
+                op.get_result(ctx)
+            }
+            Some(mask_dtype) if mask_dtype.is_float() => mask_value,
+            _ => return unsupported("an integer mask"),
+        };
+        scores = gen_binary(ctx, ins, node, scores, mask_value, scores_ty, AddOp::new)?;
+    }
+    let parts = gen_softmax_parts(ctx, ins, node, scores, 3)?;
+    let weights = gen_binary(ctx, ins, node, parts.exp, parts.sum, scores_ty, DivOp::new)?;
+    let declared = arg_type_to_type(ctx, &outputs[0].ty)?;
+    let result = gen_matmul(ctx, ins, node, weights, value, declared)?;
+    Ok(vec![result])
+}
+
 /// Build an ONNX `Unsqueeze` of `input : input_ty`.
 ///
 /// Sets `result_shape[axes[i]] = 1`, and fills the other dimensions from `input`, in order.
@@ -1662,9 +2367,9 @@ fn build_slice(
             })?;
         let unsupported_bound =
             || input_error_noloc!(FromOnnxGraphErr::UnsupportedSliceBound { node: name(), dim });
-        let start = gen_slice_bound(ctx, ins, starts[i], (input, dim), &sizes[dim])
+        let start = gen_slice_bound(ctx, ins, &starts[i], (input, dim), &sizes[dim])
             .ok_or_else(unsupported_bound)?;
-        let end = gen_slice_bound(ctx, ins, ends[i], (input, dim), &sizes[dim])
+        let end = gen_slice_bound(ctx, ins, &ends[i], (input, dim), &sizes[dim])
             .ok_or_else(unsupported_bound)?;
         sizes[dim] = match (&start, end) {
             (SliceParam::Static(start), SliceParam::Static(end)) => {
@@ -1692,16 +2397,16 @@ fn build_slice(
 /// - A negative `bound` is relative to the end of the dimension: `bound + dim_size`.
 /// - The result is clamped to `[0, dim_size]`.
 ///
-/// Returns `None` if `bound` is negative and the dimension is dynamic.
+/// Returns `None` if it cannot normalize `bound`.
 fn gen_slice_bound(
     ctx: &mut Context,
     ins: &mut OpInserter,
-    bound: ShapeElement,
+    bound: &ShapeElement,
     (tensor, dim): (Value, usize),
     dim_size: &SliceParam,
 ) -> Option<SliceParam> {
     let bound = match (bound, dim_size) {
-        (ShapeElement::Constant(bound), SliceParam::Static(dim_size)) => {
+        (&ShapeElement::Constant(bound), SliceParam::Static(dim_size)) => {
             let magnitude = usize::try_from(bound.unsigned_abs()).unwrap_or(usize::MAX);
             return Some(SliceParam::Static(if bound < 0 {
                 dim_size.saturating_sub(magnitude)
@@ -1712,14 +2417,14 @@ fn gen_slice_bound(
         (ShapeElement::Constant(0), _) => return Some(SliceParam::Static(0)),
         // ONNX uses the largest integer for the end of a dimension of unknown size.
         (ShapeElement::Constant(i64::MAX), _) => return Some(dim_size.clone()),
-        (ShapeElement::Constant(bound), _) => {
+        (&ShapeElement::Constant(bound), _) => {
             let bound = usize::try_from(bound).ok()?;
             gen_index_constant(ctx, ins, bound)
         }
-        (bound, _) if bound == (ShapeElement::DimSize { tensor, dim }) => {
+        (bound, _) if *bound == ShapeElement::DimSize(TensorDimSize { tensor, dim }) => {
             return Some(dim_size.clone());
         }
-        (ShapeElement::DimSize { tensor, dim }, _) => gen_dim_size(ctx, ins, tensor, dim),
+        (bound, _) => bound.gen_index(ctx, ins)?,
     };
     let dim_size = match dim_size {
         SliceParam::Static(size) => gen_index_constant(ctx, ins, *size),
@@ -1794,7 +2499,7 @@ fn infer_reshape_shape(input_shape: &Shape, spec: &[ShapeElement]) -> Shape {
         .map(|(dim, element)| match element {
             ShapeElement::Constant(0) => input_shape.get(dim).cloned(),
             ShapeElement::Constant(size) => usize::try_from(*size).ok().map(Dimension::Static),
-            ShapeElement::DimSize { .. } => None,
+            ShapeElement::DimSize(_) | ShapeElement::Sum { .. } => None,
         })
         .map(|size| size.unwrap_or(Dimension::Dynamic))
         .collect();
@@ -1850,9 +2555,9 @@ fn gen_reshape_dynamic_dim_sizes(
     }
 
     // The result `dim` size. `None` if `spec[dim]` is `-1`.
-    let known_result_dim_size = |dim: usize| match (&result_shape[dim], spec[dim]) {
+    let known_result_dim_size = |dim: usize| match (&result_shape[dim], &spec[dim]) {
         (Dimension::Static(size), _) => Some(DimSizeProduct::of_static(*size)),
-        (Dimension::Dynamic, ShapeElement::DimSize { tensor, dim }) => {
+        (Dimension::Dynamic, &ShapeElement::DimSize(TensorDimSize { tensor, dim })) => {
             Some(DimSizeProduct::of_dims(ctx, tensor, [dim]))
         }
         (Dimension::Dynamic, ShapeElement::Constant(0)) if dim < input_rank => {
@@ -1973,13 +2678,27 @@ fn gen_scaled(
             });
         }
     }
-    let scale = gen_scalar_constant(ctx, ins, scale.into(), dtype)?;
+    let scale = gen_scalar_constant_from_f64(ctx, ins, scale.into(), dtype)?;
     let value_ty = value.get_type(ctx);
     gen_binary(ctx, ins, node, value, scale, value_ty, MulOp::new)
 }
 
-/// Generate a scalar constant of `dtype` with `value`.
-fn gen_scalar_constant(
+/// Generate a scalar constant of `dtype` from `value`.
+fn gen_scalar_constant_from_i64(
+    ctx: &mut Context,
+    ins: &mut OpInserter,
+    value: i64,
+    dtype: DType,
+) -> Result<Value> {
+    let data = TensorData::new(vec![value], Vec::<usize>::new()).convert_dtype(dtype);
+    let element_type = dtype_to_type(ctx, dtype)?;
+    let op = ConstantOp::new(ctx, constant_value_attr(ctx, &data, element_type)?);
+    ins.append_op(ctx, &op);
+    Ok(op.get_result(ctx))
+}
+
+/// Generate a scalar constant of `dtype` from `value`.
+fn gen_scalar_constant_from_f64(
     ctx: &mut Context,
     ins: &mut OpInserter,
     value: f64,
@@ -2138,6 +2857,67 @@ fn resolve_shape_value(
         Some(Definition::Shape(elements)) => Ok(elements.clone()),
         Some(Definition::Value(_)) => Err(not_a_shape()),
         None => input_err_noloc!(FromOnnxGraphErr::UndefinedValue(arg.name.clone())),
+    }
+}
+
+/// Does a node with `inputs` compute a [shape value](Definition::Shape)?
+///
+/// Returns true when at least one input is a shape value and all inputs are either a shape
+/// value or an integer constant.
+fn is_shape_computation(scopes: &ValueScopes, inputs: &[Argument]) -> bool {
+    let is_shape = |input: &Argument| {
+        matches!(input.value_source, ValueSource::Dynamic)
+            && matches!(scopes.lookup(&input.name), Some(Definition::Shape(_)))
+    };
+    let is_integer_constant = |input: &Argument| {
+        !matches!(input.value_source, ValueSource::Dynamic)
+            && input.value().is_some_and(|data| !data.dtype().is_float())
+    };
+    inputs.iter().any(is_shape)
+        && inputs
+            .iter()
+            .all(|input| is_shape(input) || is_integer_constant(input))
+}
+
+/// Resolve the shape value `inputs` of `node_name`, and return their elements at each
+/// position of their broadcast. An input of length 1 is repeated at each position.
+fn resolve_shape_operands(
+    scopes: &ValueScopes,
+    inputs: &[Argument],
+    node_name: &str,
+) -> Result<Vec<Vec<ShapeElement>>> {
+    let operands = inputs
+        .iter()
+        .map(|input| resolve_shape_value(scopes, input, node_name))
+        .collect::<Result<Vec<_>>>()?;
+    let len = operands.iter().map(Vec::len).max().unwrap_or(0);
+    if operands
+        .iter()
+        .any(|operand| operand.len() != len && operand.len() != 1)
+    {
+        return input_err_noloc!(FromOnnxGraphErr::ShapeLengthMismatch(node_name.to_string()));
+    }
+    Ok((0..len)
+        .map(|position| {
+            operands
+                .iter()
+                .map(|operand| operand[position.min(operand.len() - 1)].clone())
+                .collect()
+        })
+        .collect())
+}
+
+/// Try and determine `lhs == rhs` statically.
+fn shape_elements_equal(lhs: &ShapeElement, rhs: &ShapeElement) -> Option<bool> {
+    if lhs == rhs {
+        return Some(true);
+    }
+    match (lhs.constant(), rhs.constant()) {
+        (Some(_), Some(_)) => Some(false),
+        // A constant can't equal an element whose lowest value is larger.
+        (Some(constant), None) if constant < rhs.lower_bound() => Some(false),
+        (None, Some(constant)) if constant < lhs.lower_bound() => Some(false),
+        _ => None,
     }
 }
 
